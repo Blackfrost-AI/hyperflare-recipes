@@ -61,7 +61,7 @@ from .attention import QSAState, RotaryTables
 from .decoder import DecoderScratch, ModelWeights, PreparedDecoder
 from .decoder_state import DecoderInputs, PreparedDecoderState, PreparedResume
 from .maintenance import PreparedMaintenance
-from .ple import PLETable
+from .ple import LookaheadInputs, PLETable
 from .sampling import DeviceRequestState
 from .state import (
     HybridStateLayout,
@@ -513,7 +513,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 feature_slot=inputs.vision_feature_slot)
             vision_inputs = VisionInputs.allocate(device)
             vision_scratch = {}
-            buffers = {**inputs.buffers(), **table.buffers(), **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
+            lookahead_inputs = (
+                LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
+                if table.prefetch_mailbox is not None else None
+            )
+            buffers = {**inputs.buffers(), **table.buffers(),
+                **(lookahead_inputs.buffers() if lookahead_inputs is not None else {}),
+                **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
                 **{f"state_{name}": getattr(transfer, name) for name in transfer.__dataclass_fields__},
                 **{name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__},
                 "frame_index": frame, "submission_sequence": sequence, **completion.buffers(),
@@ -624,7 +630,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                 embedding_injection=injection, max_cache_pages=planned_pages,
                                 sampling_workspace=sampling_workspace, result_runtime=result_collective,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
-                                sample=sample, **decoder_collectives)
+                                sample=sample,
+                                lookahead_inputs=lookahead_inputs if graph_kind == "prefill" else None,
+                                **decoder_collectives)
                             # Retain speculative prefill absorption on non-terminal chunks so
                             # classic MTP Layer-48 KV and DFlash2 draft KV rings remain complete
                             # at any dynamically selected prefix checkpoint cut.
@@ -637,9 +645,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                 decoder.functional(session=session)
                                 decoder.release_outputs()
                                 forward = PreparedDecoderForward(decoder)
+                            fields = forward_fields
+                            if graph_kind == "prefill" and lookahead_inputs is not None:
+                                fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")
                             add(name, forward, graph_kind, rows,
                                 capacity if mode == "prefill" else 1,
-                                forward_fields, enabled=enabled)
+                                fields, enabled=enabled)
                             decoders.append(decoder)
 
             if speculation is not None:
@@ -823,7 +834,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(config.max_active, max(config.speculative_widths), config.speculative_token_capacity),
                 speculative_fixed_width=config.speculative_fixed_width)
-        resources = (scoring, weights, table, session, state, requests, inputs, workspaces, rotary,
+        resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
             cache, final_cache, admission, transfer, features, vision_inputs,
             functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator)
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
