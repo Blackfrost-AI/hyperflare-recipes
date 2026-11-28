@@ -29,6 +29,33 @@ ROWS_PER_PLANE = 2500012
 TABLE_BYTES = TABLE_ROWS * 90
 
 
+def _supports_advisory_prefetch() -> bool:
+    from ignition.components.ngram_delivery import PreparedPLELookup
+
+    return hasattr(PreparedPLELookup, "publish_lookahead")
+
+
+@dataclass(frozen=True)
+class LookaheadInputs:
+    """Upcoming prefill-chunk token window consumed by graph-driven advisory prefetch."""
+
+    lookahead_token_ids: torch.Tensor
+    lookahead_query_lengths: torch.Tensor
+
+    @classmethod
+    def allocate(cls, tokens: int, capacity: int, device) -> LookaheadInputs:
+        return cls(
+            torch.zeros(tokens, dtype=torch.int64, device=device),
+            torch.zeros(capacity, dtype=torch.int32, device=device),
+        )
+
+    def buffers(self) -> dict[str, torch.Tensor]:
+        return {
+            "lookahead_token_ids": self.lookahead_token_ids,
+            "lookahead_query_lengths": self.lookahead_query_lengths,
+        }
+
+
 def _read_small(manifest: CheckpointManifest, name: str) -> torch.Tensor:
     metadata = manifest.tensors[name]
     if metadata.nbytes > 1024:
@@ -106,6 +133,7 @@ class PLETable:
     global_scale: float
     sequence: torch.Tensor | None = None
     timings: object = None
+    prefetch_mailbox: object = None
 
     @classmethod
     def load(cls, manifest, device, *, tokens, progress=None, host_allocator=None):
@@ -133,8 +161,17 @@ class PLETable:
             shape = (tokens * heads + 1,)
             mailbox = (MappedHostAllocation(shape, torch.int64, device) if host_allocator is None
                        else host_allocator("ple_requests", shape, torch.int64))
+            prefetch_mailbox = None
             try:
                 mailbox.host_view.zero_()
+                if _supports_advisory_prefetch():
+                    prefetch_shape = (tokens * heads + 2,)
+                    prefetch_mailbox = (
+                        MappedHostAllocation(prefetch_shape, torch.int64, device)
+                        if host_allocator is None
+                        else host_allocator("ple_prefetch", prefetch_shape, torch.int64)
+                    )
+                    prefetch_mailbox.host_view.zero_()
                 ready = torch.cuda.Event(external=True)
                 ready.record(torch.cuda.current_stream(device))
                 table = cls(config, layout, ple_embedding.allocate_geometry(layout.geometry, device=device,
@@ -143,8 +180,10 @@ class PLETable:
                     torch.zeros((tokens * heads, 80), dtype=torch.uint8, device=device),
                     torch.zeros((tokens * heads, 10), dtype=torch.uint8, device=device),
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
-                    float(scale.item()))
+                    float(scale.item()), prefetch_mailbox=prefetch_mailbox)
             except BaseException:
+                if prefetch_mailbox is not None:
+                    prefetch_mailbox.close()
                 mailbox.close()
                 raise
             stage.update(f"{TABLE_BYTES / (1 << 30):.1f} GiB table")
@@ -152,7 +191,9 @@ class PLETable:
 
     def buffers(self):
         return dict(ple_weights=self.weights, ple_scales=self.scales, ple_hashes=self.hashes,
-                    ple_requests=self.mailbox.device_view, **self.timings.buffers())
+                    ple_requests=self.mailbox.device_view,
+                    **({"ple_prefetch": self.prefetch_mailbox.device_view} if self.prefetch_mailbox is not None else {}),
+                    **self.timings.buffers())
 
     def events(self):
         return {"ple_ready": self.ready.cuda_event}
@@ -167,6 +208,7 @@ class PLETable:
         table = dict(layer=1, rows=TABLE_ROWS, embedding_width=160, scale_block=16,
             encoding="NVFP4_E4M3_GLOBAL", weight_buffer="ple_weights", scale_buffer="ple_scales",
             hash_buffer="ple_hashes", ready_event="ple_ready", request_buffer="ple_requests",
+            **({"prefetch_buffer": "ple_prefetch"} if self.prefetch_mailbox is not None else {}),
             global_scale=self.global_scale, hash=hashes)
         for name, sources in zip(("weights", "scales"), self.sources, strict=True):
             table[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)
@@ -175,6 +217,8 @@ class PLETable:
                     compressed_vocabulary=self.config["vocab_size"], tables=[table])
 
     def close(self):
+        if self.prefetch_mailbox is not None:
+            self.prefetch_mailbox.close()
         self.mailbox.close()
 
 
@@ -302,6 +346,7 @@ class PreparedPLE:
         partitions=None,
         runtime=None,
         coordinator=None,
+        lookahead_inputs=None,
     ):
         _validate_geometry(module)
         if mode not in ("decode", "prefill"):
@@ -366,6 +411,11 @@ class PreparedPLE:
             session=session, name=f"{name}.embedding",
             barrier=readiness_barrier(self.device, runtime=runtime, session=session,
                                       coordinator=coordinator, name=f"{name}.embedding.readiness"))
+        self.lookahead_inputs = lookahead_inputs
+        self.prefetch_mailbox = (
+            None if table.prefetch_mailbox is None else table.prefetch_mailbox.device_view
+        )
+        self.heads = table.layout.caps.head_count
         self.embedding_output = scratch.embedding
         self.key_projection = UnquantizedProjection(
             self.embedding_output,
@@ -470,6 +520,42 @@ class PreparedPLE:
         self.embedding_output = self.partitions = None
         self.token_rows = self.sequence_rows = None
 
+    def publish_lookahead(self, metadata) -> None:
+        """Hash upcoming prompt tokens and publish advisory row IDs before the real mailbox."""
+        if self.lookahead_inputs is None or self.prefetch_mailbox is None:
+            return
+        starts = metadata.query_start_loc[:-1].long()
+        ends = metadata.query_start_loc[1:].long()
+        lengths = (ends - starts).clamp(min=0)
+        rows = starts.numel()
+        device = starts.device
+        la_tokens = self.lookahead_inputs.lookahead_token_ids[:self.tokens]
+        la_lengths = torch.where(
+            lengths > 0,
+            self.lookahead_inputs.lookahead_query_lengths[:rows],
+            0,
+        ).clamp(0, self.tokens)
+        la_ends = la_lengths.cumsum(0).clamp(max=self.tokens).to(torch.int32)
+        la_qsl = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), la_ends))
+        # Separate 1-element tensors stay 16-byte aligned for ple_hash; pass the full
+        # row count whenever active so _request_ids_kernel maps non-compacted la_qsl
+        # slots to their true sequence row and cross-chunk history.
+        la_num_tokens = la_ends[-1:].clone()
+        la_num_seqs = torch.where(la_num_tokens > 0, rows, 0).to(torch.int32)
+        la_live_rows = la_num_tokens.to(torch.int64) * self.heads
+        columns = torch.arange(2, dtype=torch.int64, device=device)
+        relative = lengths[:, None] + columns - 2
+        indices = (starts[:, None] + relative).clamp(0, metadata.token_ids.numel() - 1)
+        next_history = torch.where(
+            relative >= 0,
+            metadata.token_ids[indices],
+            metadata.committed_history.gather(1, (relative + 2).clamp(0, 1)),
+        )
+        self.embedding_lookup.publish_lookahead(
+            la_tokens, la_qsl, next_history, la_num_seqs, la_num_tokens,
+            la_live_rows, self.prefetch_mailbox,
+        )
+
     def __call__(self, source: torch.Tensor, metadata, partitions=None) -> torch.Tensor:
         embedding = self.embedding_lookup(source, metadata)
         key = self.module.norm_key(self.key_projection(embedding)).view(self.tokens, 4, 2560)
@@ -545,6 +631,7 @@ class PreparedPLEConvolution:
 
 
 __all__ = [
+    "LookaheadInputs",
     "PLETable",
     "PLEMetadata",
     "PLEScratch",

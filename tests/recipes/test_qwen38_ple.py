@@ -448,3 +448,237 @@ def test_ple_rank_rows_cover_the_checkpoint_once(manifest, world):
         if rank:
             assert layouts[rank - 1].shard_end == layout.shard_start
     assert sum(layout.weight_shape[0] * 90 for layout in layouts) == TABLE_BYTES
+
+
+def test_ple_table_prefetch_metadata_buffers_and_close(tmp_path):
+    from types import SimpleNamespace
+    from ignition.preparation.runtime_core import FileSource
+
+    geometry = SimpleNamespace(multipliers=(13, 17, 19), prime_sizes=(29, 31, 37, 41),
+                               table_offsets=(0, 29, 60, 97))
+    layout = SimpleNamespace(caps=SimpleNamespace(eos_token_id=248044, head_count=4), geometry=geometry)
+    for plane in ("weights", "scales"):
+        for part in range(2):
+            (tmp_path / f"{plane}-{part}").write_bytes(bytes(256))
+    sources = tuple(
+        tuple(FileSource(tmp_path / f"{plane}-{part}", 0, 90) for part in range(2))
+        for plane in ("weights", "scales")
+    )
+    closed = []
+
+    class FakeMailbox:
+        def __init__(self, name, length):
+            self.name = name
+            self.host_view = torch.zeros((length,), dtype=torch.int64)
+            self.device_view = self.host_view
+
+        def close(self):
+            closed.append(self.name)
+
+    req = FakeMailbox("req", 33)
+    pre = FakeMailbox("pre", 34)
+    timings = SimpleNamespace(buffers=lambda: {"readiness_timestamps": torch.zeros((2, 3), dtype=torch.int64)})
+    table = PLETable(
+        dict(vocab_size=248320, ngram_size=3, heads_per_ngram=2), layout,
+        None, torch.tensor([0.125], dtype=torch.float32),
+        torch.zeros((32, 80), dtype=torch.uint8),
+        torch.zeros((32, 10), dtype=torch.uint8),
+        torch.full((8, 4), -1, dtype=torch.int64),
+        req, None, sources, 0.125, timings=timings, prefetch_mailbox=pre,
+    )
+    assert table.export_metadata()["tables"][0]["prefetch_buffer"] == "ple_prefetch"
+    assert table.buffers()["ple_prefetch"] is pre.device_view
+    table.close()
+    assert closed == ["pre", "req"]
+
+
+def test_qwen38_ple_publish_lookahead_history_multiseq_and_contract():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38.ple import LookaheadInputs
+    from hyperflare_recipes.recipes.qwen38.contract import prepare as prepare_contract
+    from ignition.preparation import runtime_core_pb2 as proto
+    from ignition.preparation.execution import GraphSignature
+
+    captured = []
+
+    class FakeLookup:
+        def publish_lookahead(self, token_ids, query_start, history, num_seqs, num_tokens, live_rows, mailbox):
+            captured.append((
+                token_ids.clone(), query_start.clone(), history.clone(),
+                num_seqs.clone(), num_tokens.clone(), live_rows.clone(), mailbox,
+            ))
+
+    tokens = 12
+    rows = 4
+    heads = 16
+    lookahead_inputs = LookaheadInputs.allocate(tokens, rows, "cpu")
+    prefetch_mailbox = torch.zeros((tokens * heads + 2,), dtype=torch.int64)
+    ple = object.__new__(PreparedPLE)
+    ple.tokens = tokens
+    ple.heads = heads
+    ple.lookahead_inputs = lookahead_inputs
+    ple.prefetch_mailbox = prefetch_mailbox
+    ple.embedding_lookup = FakeLookup()
+
+    # Row 0: length 0 (inactive); Row 1: length 1 (uses committed_history[1, 1] + token);
+    # Row 2: length 3 (uses last 2 tokens); Row 3: length 2 (uses both tokens).
+    meta = PLEMetadata.allocate(tokens, rows, "cpu", eos_token_id=248044)
+    meta.token_ids[:6].copy_(torch.tensor([101, 201, 202, 203, 301, 302], dtype=torch.int64))
+    meta.query_start_loc.copy_(torch.tensor([0, 0, 1, 4, 6], dtype=torch.int32))
+    meta.committed_history.copy_(torch.tensor([
+        [10, 11],
+        [20, 21],
+        [30, 31],
+        [40, 41],
+    ], dtype=torch.int64))
+    lookahead_inputs.lookahead_token_ids[:5].copy_(torch.tensor([501, 502, 503, 504, 505], dtype=torch.int64))
+    # Row 0 has non-zero lookahead in buffer, but current length is 0 -> must be masked out.
+    # Row 1 has 0 lookahead; Row 2 has 3 lookahead; Row 3 has 2 lookahead.
+    lookahead_inputs.lookahead_query_lengths.copy_(torch.tensor([4, 0, 3, 2], dtype=torch.int32))
+
+    ple.publish_lookahead(meta)
+    assert len(captured) == 1
+    la_tok, la_qsl, next_hist, la_nseqs, la_ntoks, la_rows, mb = captured[0]
+    assert mb is prefetch_mailbox
+    assert torch.equal(la_tok[:5], torch.tensor([501, 502, 503, 504, 505], dtype=torch.int64))
+    assert la_qsl.tolist() == [0, 0, 0, 3, 5]
+    # Non-compacted la_qsl must pass full row count so _request_ids_kernel reaches rows 2 and 3.
+    assert la_nseqs.tolist() == [4]
+    assert la_ntoks.tolist() == [5]
+    assert la_rows.tolist() == [5 * heads]
+    assert next_hist.tolist() == [
+        [10, 11],
+        [21, 101],
+        [202, 203],
+        [301, 302],
+    ]
+
+    # Zero lookahead across all active rows publishes num_seqs=0, num_tokens=0, live_rows=0.
+    lookahead_inputs.lookahead_query_lengths.zero_()
+    ple.publish_lookahead(meta)
+    _, la_qsl0, _, la_nseqs0, la_ntoks0, la_rows0, _ = captured[1]
+    assert la_qsl0.tolist() == [0, 0, 0, 0, 0]
+    assert la_nseqs0.tolist() == [0]
+    assert la_ntoks0.tolist() == [0]
+    assert la_rows0.tolist() == [0]
+
+    # Contract preparation emits PROMPT_LOOKAHEAD_* only on prefill graphs that declare them.
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(
+            row_bytes=64,
+            region=lambda name: SimpleNamespace(offset=0, nbytes=8),
+        )
+    )
+    signatures = {
+        "prefill4096": GraphSignature(
+            "prefill", 1, 4096,
+            ("token_ids", "query_lengths", "lookahead_token_ids", "lookahead_query_lengths"),
+        ),
+        "terminal_prefill4096": GraphSignature(
+            "terminal_prefill", 1, 4096,
+            ("token_ids", "query_lengths"),
+        ),
+        "decode1": GraphSignature("decode", 1, 1, ("query_lengths",)),
+    }
+    contract = prepare_contract(signatures, {}, pool, page_tokens=64, draft_lag=None, embedding_tables=(0,))
+    by_name = {g["graph"]: g for g in contract["graphs"]}
+    prefill_sources = {inp["source"] for inp in by_name["prefill4096"]["inputs"]}
+    terminal_sources = {inp["source"] for inp in by_name["terminal_prefill4096"]["inputs"]}
+    decode_sources = {inp["source"] for inp in by_name["decode1"]["inputs"]}
+    assert {proto.PROMPT_LOOKAHEAD_TOKEN, proto.PROMPT_LOOKAHEAD_LENGTH} <= prefill_sources
+    assert proto.PROMPT_LOOKAHEAD_TOKEN not in terminal_sources
+    assert proto.PROMPT_LOOKAHEAD_LENGTH not in terminal_sources
+    assert proto.PROMPT_LOOKAHEAD_TOKEN not in decode_sources
+
+
+@CUDA
+@torch.no_grad()
+def test_qwen38_ple_lookahead_cuda_graph_matches_next_chunk_hashes(cuda_components):
+    """Captured PLE lookahead publishes exact next-chunk row IDs to mapped host memory."""
+    from b12x.preparation import PreparationSession
+    from hyperflare_recipes.recipes.qwen38.ple import LookaheadInputs
+
+    module, projections, table = cuda_components
+    assert table.prefetch_mailbox is not None
+    device = torch.device("cuda", 0)
+    tokens, rows = 32, 3
+    heads = table.layout.caps.head_count
+    convolution = allocate_convolution_state(4, device)
+    source = torch.zeros((tokens, 10240), dtype=torch.bfloat16, device=device)
+    scratch = PLEScratch.allocate(tokens, device)
+    metadata = PLEMetadata.allocate(tokens, rows, device)
+    lookahead_inputs = LookaheadInputs.allocate(tokens, rows, device)
+
+    with PreparationSession(device=device, autotune=False, compile_workers=1) as session:
+        adapter = PreparedPLE(
+            module, projections, source, scratch, convolution, metadata, table,
+            mode="prefill", session=session, name="ple.lookahead",
+            lookahead_inputs=lookahead_inputs,
+        )
+        adapter.functional(session=session)
+
+        def publish_both():
+            adapter.publish_lookahead(metadata)
+            adapter.embedding_lookup.publish(metadata)
+
+        # Warm and capture into a CUDA graph.
+        publish_both()
+        torch.cuda.synchronize()
+        session.freeze()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            publish_both()
+        torch.cuda.synchronize()
+
+        try:
+            # Multi-sequence step where row 0 has 0 lookahead and row 1 has 5 lookahead tokens,
+            # verifying both cross-chunk history handoff and non-compacted la_qsl attribution.
+            cur_seq0 = torch.tensor([11, 12, 13], dtype=torch.int64, device=device)
+            cur_seq1 = torch.tensor([21, 22, 23, 24], dtype=torch.int64, device=device)
+            la_seq1 = torch.tensor([31, 32, 33, 34, 35], dtype=torch.int64, device=device)
+            metadata.token_ids.fill_(248044)
+            metadata.token_ids[:7].copy_(torch.cat((cur_seq0, cur_seq1)))
+            metadata.query_start_loc.copy_(torch.tensor([0, 3, 7, 7], dtype=torch.int32, device=device))
+            metadata.committed_history.fill_(248044)
+            metadata.num_seqs.fill_(2)
+            metadata.num_tokens.fill_(7)
+            lookahead_inputs.lookahead_token_ids.fill_(248044)
+            lookahead_inputs.lookahead_token_ids[:5].copy_(la_seq1)
+            lookahead_inputs.lookahead_query_lengths.copy_(torch.tensor([0, 5, 0], dtype=torch.int32, device=device))
+            table.sequence.fill_(42)
+            table.prefetch_mailbox.host_view.fill_(-77)
+            table.mailbox.host_view.fill_(-77)
+            torch.cuda.synchronize()
+
+            allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+
+            prefetch_view = table.prefetch_mailbox.host_view
+            assert int(prefetch_view[-1].item()) == 42
+            assert int(prefetch_view[-2].item()) == 5 * heads
+            published_la = prefetch_view[: 5 * heads].view(5, heads).clone()
+
+            # Compare against publishing la_seq1 as an actual synchronous step with seq1's
+            # committed history [23, 24] (the last two tokens of cur_seq1).
+            metadata.token_ids.fill_(248044)
+            metadata.token_ids[:5].copy_(la_seq1)
+            metadata.query_start_loc.copy_(torch.tensor([0, 5, 5, 5], dtype=torch.int32, device=device))
+            metadata.committed_history.fill_(248044)
+            metadata.committed_history[0].copy_(torch.tensor([23, 24], dtype=torch.int64, device=device))
+            metadata.num_seqs.fill_(1)
+            metadata.num_tokens.fill_(5)
+            lookahead_inputs.lookahead_query_lengths.zero_()
+            table.sequence.fill_(43)
+            torch.cuda.synchronize()
+
+            graph.replay()
+            torch.cuda.synchronize()
+
+            assert int(table.prefetch_mailbox.host_view[-1].item()) == 43
+            assert int(table.prefetch_mailbox.host_view[-2].item()) == 0
+            expected_ids = table.mailbox.host_view[: 5 * heads].view(5, heads).clone()
+            assert torch.equal(published_la, expected_ids)
+        finally:
+            graph.reset()

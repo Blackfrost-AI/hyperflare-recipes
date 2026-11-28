@@ -247,7 +247,10 @@ class PreparedTableRequests:
             ).clamp(0, self.tokens)
             la_ends = la_lengths.cumsum(0).clamp(max=self.tokens).to(torch.int32)
             la_qsl = torch.cat((torch.zeros(1, dtype=torch.int32, device=m.starts.device), la_ends))
-            la_live_seqs = (la_lengths > 0).sum().reshape(1).to(torch.int32)
+            # Pass the full row count whenever any lookahead token is active so
+            # _request_ids_kernel binary-searches all non-compacted la_qsl slots
+            # and attributes each token to its true sequence row and history.
+            la_live_seqs = torch.where(la_ends[-1:] > 0, rows, 0).to(torch.int32)
             la_live_counts = torch.cat((la_ends[-1:], la_live_seqs))
             la_live_rows = la_ends[-1:].to(torch.int64) * self.staged_heads
             relative = m.lengths[:, None].long() + columns - 3

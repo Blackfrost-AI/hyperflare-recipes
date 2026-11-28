@@ -482,3 +482,166 @@ def test_compact_lookup_local_make_fx_has_no_index_select(monkeypatch, tmp_path)
     ops = [str(node.target) for node in gm.graph.nodes if node.op == "call_function"]
     assert any("staged_engram_compact" in op for op in ops)
     assert not any("index_select" in op for op in ops)
+
+
+def test_lookahead_multi_seq_preserves_row_attribution_with_zero_length_leading_lanes(monkeypatch, tmp_path):
+    """Non-compacted la_qsl with leading/interior zero lengths attributes tokens to their true sequence row."""
+    geometry = b12x_engram.build_geometry(layer_ids=(1,), base_table_size=101, compressed_vocab_size=32)
+    rows = geometry.num_embeddings[0]
+    (tmp_path / "w.bin").write_bytes(bytes(rows * 256))
+    (tmp_path / "s.bin").write_bytes(bytes(rows * 8))
+
+    monkeypatch.setattr(core_engram.engram, "Caps", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(core_engram.engram, "plan", lambda caps, **kw: SimpleNamespace(
+        handle=77, request=lambda **rkw: SimpleNamespace(**rkw)))
+    monkeypatch.setattr(core_engram, "declare", lambda session, reqs: None)
+    monkeypatch.setattr(ds_engram, "gather_rows", lambda region, state_rows, dst: dst.copy_(region[state_rows]))
+
+    def request_ids_like_triton(starts, num_seqs, num_tokens):
+        """Exact replica of b12x/sequence/ple_hash/_kernels.py:_request_ids_kernel."""
+        out = []
+        for token in range(num_tokens):
+            low = 0
+            high = max(num_seqs, 1)
+            while low + 1 < high:
+                middle = (low + high) // 2
+                if int(starts[middle]) <= token:
+                    low = middle
+                else:
+                    high = middle
+            out.append(low if num_seqs > 0 else -1)
+        return out
+
+    def fake_hash_op(handle, token_ids, mask, starts, slots, history, num_seqs, num_tokens,
+                     out_hashes, compressed, request_ids, prepared_tokens):
+        live_tokens = int(num_tokens.item())
+        live_seqs = int(num_seqs.item())
+        out_hashes.fill_(-1)
+        if live_tokens <= 0 or live_seqs <= 0:
+            return
+        req_ids = request_ids_like_triton(starts.tolist(), live_seqs, live_tokens)
+        # Hash each token against the exact sequence row assigned by _request_ids_kernel.
+        for token, req in enumerate(req_ids):
+            start = int(starts[req])
+            # Re-invoke hash_reference on the attributed sequence slice so any
+            # misattribution reads the wrong history row and diverges immediately.
+            end = int(starts[req + 1]) if req + 1 < len(starts) else live_tokens
+            if token >= end:
+                # Token fell into a zero-length slot: hash with that wrong row's history!
+                sub_tokens = [int(token_ids[token])]
+                sub_mask = [bool(mask[token])]
+                ref = hash_reference(
+                    sub_tokens, sub_mask, [0, 1], [int(slots[req])],
+                    history.tolist(), tuple(range(32)), geometry, layer_id=1,
+                )
+                out_hashes[token].copy_(ref[0])
+            else:
+                local_idx = token - start
+                sub_tokens = token_ids[start:end].tolist()
+                sub_mask = mask[start:end].tolist()
+                ref = hash_reference(
+                    sub_tokens, sub_mask, [0, end - start], [int(slots[req])],
+                    history.tolist(), tuple(range(32)), geometry, layer_id=1,
+                )
+                out_hashes[token].copy_(ref[local_idx])
+
+    def fake_publish(ids, mailbox, sequence):
+        n = ids.numel()
+        mailbox[:n].copy_(ids.reshape(-1))
+        mailbox[-1] = sequence[0]
+
+    def fake_publish_advisory(ids, live_rows, mailbox, sequence):
+        n = int(live_rows.item())
+        mailbox.fill_(-99)
+        if n > 0:
+            mailbox[:n].copy_(ids.reshape(-1)[:n])
+        mailbox[-2] = n
+        mailbox[-1] = sequence[0]
+
+    monkeypatch.setattr(core_engram, "hash_op", fake_hash_op)
+    monkeypatch.setattr(core_engram, "publish_requests", fake_publish)
+    monkeypatch.setattr(core_engram, "publish_advisory_requests", fake_publish_advisory)
+
+    tokens = 16
+    seqs = 4
+    tables, _ = _make_tables_pair(tmp_path, geometry, world=1, rank=0, tokens=tokens, compact=False)
+    prefetch_tensor = torch.zeros((tokens * 24 + 2,), dtype=torch.int64)
+    tables = ds_engram.Tables(
+        tables.geometry, tables.token_map, tables.sources, tables.inputs, tables.mailboxes,
+        tables.sequence, tables.shard, tables.row_mapping, tables.columns,
+        prefetch_mailboxes={1: SimpleNamespace(host_view=prefetch_tensor, device_view=prefetch_tensor)},
+    )
+    lookahead_inputs = ds_engram.LookaheadInputs.allocate(tokens, seqs, "cpu")
+    meta = Metadata.allocate(tokens, seqs, 2, "cpu", max_query_tokens=tokens)
+    # 4 active sequences with distinct current-chunk tokens so their 3-token cross-chunk
+    # histories are completely distinct.
+    chunk_seqs = [
+        [3, 4, 5],
+        [10, 11, 12, 13],
+        [18, 19],
+        [25, 26, 27],
+    ]
+    flat_chunk = [tok for seq in chunk_seqs for tok in seq]
+    meta.token_ids[:len(flat_chunk)].copy_(torch.tensor(flat_chunk, dtype=torch.int64))
+    meta.lengths.copy_(torch.tensor([len(seq) for seq in chunk_seqs], dtype=torch.int32))
+    qsl = [0]
+    for seq in chunk_seqs:
+        qsl.append(qsl[-1] + len(seq))
+    meta.query_start_loc.copy_(torch.tensor(qsl, dtype=torch.int32))
+    meta.starts.copy_(torch.tensor([5, 6, 7, 8], dtype=torch.int64))
+    meta.state_rows.copy_(torch.arange(seqs, dtype=torch.int64))
+    meta.live_counts[0] = len(flat_chunk)
+    meta.live_counts[1] = seqs
+    history_region = torch.tensor([
+        [1, 2, 3],
+        [6, 7, 8],
+        [14, 15, 16],
+        [21, 22, 23],
+    ], dtype=torch.int64)
+    pool = SimpleNamespace(
+        config=SimpleNamespace(text={"rms_norm_eps": 1e-6}),
+        region=lambda name: history_region,
+    )
+    reqs = ds_engram.PreparedTableRequests(
+        tables, meta, pool, session=None, name="la_req", lookahead_inputs=lookahead_inputs,
+    )
+
+    # Case 1: la_lengths = [0, 5, 0, 0] (request 0 has no lookahead; request 1 has 5 tokens).
+    la_seq1 = [20, 21, 22, 23, 24]
+    lookahead_inputs.lookahead_token_ids.zero_()
+    lookahead_inputs.lookahead_token_ids[:len(la_seq1)].copy_(torch.tensor(la_seq1, dtype=torch.int64))
+    lookahead_inputs.lookahead_query_lengths.copy_(torch.tensor([0, len(la_seq1), 0, 0], dtype=torch.int32))
+    reqs(meta)
+    assert int(prefetch_tensor[-2].item()) == len(la_seq1) * 24
+    assert int(prefetch_tensor[-1].item()) == int(tables.sequence[0].item())
+    expected_seq1 = hash_reference(
+        la_seq1, [True] * len(la_seq1), [0, len(la_seq1)], [0],
+        [[11, 12, 13]], tuple(range(32)), geometry, layer_id=1,
+    )
+    assert torch.equal(prefetch_tensor[:len(la_seq1) * 24].view(len(la_seq1), 24), expected_seq1)
+
+    # Case 2: la_lengths = [3, 0, 4, 0] (interior gap at request 1; request 2 has length-2 chunk -> history [16, 18, 19]).
+    la_seq0 = [7, 8, 9]
+    la_seq2 = [28, 29, 30, 31]
+    lookahead_inputs.lookahead_token_ids.zero_()
+    lookahead_inputs.lookahead_token_ids[:7].copy_(torch.tensor(la_seq0 + la_seq2, dtype=torch.int64))
+    lookahead_inputs.lookahead_query_lengths.copy_(torch.tensor([3, 0, 4, 0], dtype=torch.int32))
+    reqs(meta)
+    assert int(prefetch_tensor[-2].item()) == 7 * 24
+    expected_seq0 = hash_reference(
+        la_seq0, [True] * 3, [0, 3], [0],
+        [[3, 4, 5]], tuple(range(32)), geometry, layer_id=1,
+    )
+    expected_seq2 = hash_reference(
+        la_seq2, [True] * 4, [0, 4], [0],
+        [[16, 18, 19]], tuple(range(32)), geometry, layer_id=1,
+    )
+    actual = prefetch_tensor[:7 * 24].view(7, 24)
+    assert torch.equal(actual[:3], expected_seq0)
+    assert torch.equal(actual[3:7], expected_seq2)
+
+    # Case 3: zero lookahead across all lanes publishes count = 0.
+    lookahead_inputs.lookahead_query_lengths.zero_()
+    reqs(meta)
+    assert int(prefetch_tensor[-2].item()) == 0
+    assert int(prefetch_tensor[-1].item()) == int(tables.sequence[0].item())

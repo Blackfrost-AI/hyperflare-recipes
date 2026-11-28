@@ -349,7 +349,8 @@ class PreparedDecoder:
                  residual_output: torch.Tensor | None = None, verification: bool = False,
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
-                 coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True):
+                 coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
+                 lookahead_inputs=None):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -486,7 +487,8 @@ class PreparedDecoder:
             scratch.residual, scratch.ple, state.pool.ple_convolution, state.ple, ple_table,
             mode=state.mode, session=session, name=f"{name}.ple", workspace=workspaces,
             partitions=getattr(state, "ple_partitions", None),
-            runtime=runtime if barrier_runtime is None else barrier_runtime, coordinator=coordinator)
+            runtime=runtime if barrier_runtime is None else barrier_runtime, coordinator=coordinator,
+            lookahead_inputs=lookahead_inputs if state.mode == "prefill" else None)
         self.final_mixer = (
             PreparedHyperconnection(language.hyper_connection_mixer,
                 replace(scratch.hyperconnection, block_input=scratch.hidden), priming_state=scratch.residual,
@@ -725,6 +727,7 @@ class PreparedDecoder:
 
     def __call__(self, runtime):
         from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
+        self.ple.publish_lookahead(runtime.ple)
         self.ple.embedding_lookup.publish(runtime.ple)
         embedding = self.embedding(token_ids=runtime.ple.token_ids, num_rows=runtime.gdn.num_tokens)
         if self.embedding_injection is not None:
