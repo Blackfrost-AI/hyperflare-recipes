@@ -88,6 +88,9 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         Checkpoint(alias="inkling-2-mini-derisked", repository="Blackfrost-AI/Inkling-2-Mini-Derisked",
             revision="c352150aacc7d0ca4f6e4f4994cfe39b1077daa8", architecture="Inkling2LoopForConditionalGeneration",
             stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),
+        Checkpoint(alias="zero-cool-mini", repository="Blackfrost-AI/Zero-Cool-Mini",
+            revision="a538faa158bb520e64efafeb19ef6b58d90938b9", architecture="Inkling2LoopForConditionalGeneration",
+            stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),
     ),
     ranks=MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
     plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}))
