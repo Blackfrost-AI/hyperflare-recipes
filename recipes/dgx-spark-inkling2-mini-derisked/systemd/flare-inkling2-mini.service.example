@@ -1,0 +1,19 @@
+[Unit]
+Description=Native Flare/Helios Inkling-2-Mini / Zero-Cool-Mini Server (NVFP4 draft, 1M ctx)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/hyperflare-recipes
+# Include %h/.local/lib if liburing was installed in a userspace prefix
+Environment=LD_LIBRARY_PATH=%h/.local/lib
+# Update CORE_PATH, --host (keep 127.0.0.1 or private VPN/WireGuard IP), --port, and --served-model-name
+ExecStart=%h/flare-local-inference/flare-cli/target/release/flare run %h/.cache/flare/packages/models/Inkling-2-Mini-Derisked/gb10-tp1-CHANGE_ME --gpus 0 --host 127.0.0.1 --port 8000 --served-model-name Inkling-2-Mini-Derisked --max-concurrency 8 --mtp-draft-tokens 7 --prefix-cache-memory 2G --memory-limit -24G
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

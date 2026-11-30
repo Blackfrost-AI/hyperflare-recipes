@@ -1,0 +1,95 @@
+{
+  "recorded_at": "2026-11-29T23:37:31-08:00",
+  "hardware": {
+    "platform": "NVIDIA DGX Spark",
+    "gpu": "NVIDIA GB10 (SM121)",
+    "cpu": "20-core ARM (Cortex-X925 / Cortex-A725)",
+    "unified_memory_gib": 121,
+    "os": "Ubuntu 24.04.5 LTS (aarch64)",
+    "driver": "580.178.04",
+    "cuda": "13.0"
+  },
+  "software": {
+    "model": "Blackfrost-AI/Zero-Cool-Mini",
+    "base_architecture": "Inkling2LoopForConditionalGeneration (inkling2_loop, NVFP4/MXFP8 + DSpark MTP)",
+    "flare_recipes_base_commit": "1bd120f",
+    "pytorch": "2.14.1+cu132",
+    "triton": "3.8.0"
+  },
+  "export_flags": {
+    "gpus": "0",
+    "max_concurrency": 8,
+    "prefill_chunk_size": 8192,
+    "autotune_effort": "default",
+    "draft_head_quantization": "nvfp4",
+    "markov_head_quantization": "nvfp4",
+    "vision": true,
+    "warm_cache_compile_forwards_s": 119.4,
+    "graphs_captured": 142,
+    "kernels_packaged": 11744
+  },
+  "serve_flags": {
+    "max_concurrency": 8,
+    "mtp_draft_tokens": 7,
+    "mtp_adaptive_verification": true,
+    "prefix_cache_memory": "2G",
+    "memory_limit": "-24G",
+    "warm_boot_s": 16
+  },
+  "results_nvfp4_draft_adaptive": {
+    "single_stream_temp_0_300tok": {
+      "code_tok_s": [53.27, 65.10],
+      "devops_tok_s": [46.70, 44.25],
+      "prose_tok_s": [47.33, 37.62],
+      "median_tok_s": 47.0,
+      "ttft_s_range": [0.156, 0.164]
+    },
+    "single_stream_temp_1_300tok": {
+      "code_tok_s": [64.45, 45.19],
+      "devops_tok_s": [44.57, 44.75],
+      "prose_tok_s": [47.89, 37.81],
+      "median_tok_s": 45.0,
+      "ttft_s_range": [0.157, 0.169]
+    },
+    "tool_call_probe": {
+      "tool": "get_weather",
+      "arguments": {"city": "Tokyo"},
+      "finish_reason": "tool_calls",
+      "decode_tok_s": 67.95,
+      "ttft_s": 0.280
+    },
+    "long_prompt_10k": {
+      "prompt_tokens": 10067,
+      "completion_tokens": 200,
+      "prefill_tok_s": 4110.34,
+      "decode_tok_s": 54.15,
+      "ttft_s": 2.449
+    },
+    "needle_56k": {
+      "prompt_tokens": 56168,
+      "completion_tokens": 119,
+      "prefill_tok_s": 3683.86,
+      "decode_tok_s": 56.40,
+      "ttft_s": 15.247,
+      "needle_exact_recall": true,
+      "finish_reason": "stop"
+    },
+    "concurrency_250tok_temp0": {
+      "n1_total_tok_s": [76.00, 44.36],
+      "n2_total_tok_s": [69.87, 55.66],
+      "n4_total_tok_s": [86.66, 85.16],
+      "n8_total_tok_s": [125.95, 126.16]
+    },
+    "speculative_metrics": {
+      "batch1_width1_rounds": 453,
+      "batch1_width8_rounds": 1914,
+      "batch8_width1_rounds": 26,
+      "batch8_width8_rounds": 126,
+      "depth1_offered": 4033,
+      "depth1_accepted": 2729,
+      "depth1_acceptance_rate": 0.6767,
+      "accepted_draft_tokens_total": 5100,
+      "draft_request_rounds_total": 4033
+    }
+  }
+}

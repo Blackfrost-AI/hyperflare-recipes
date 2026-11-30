@@ -167,9 +167,46 @@ All measurements were taken on a single **NVIDIA DGX Spark (GB10, `sm_121`)** se
 * Speculative telemetry (`/metrics`) on the NVFP4-draft run: **`5,682` accepted draft tokens** across **`4,379` draft rounds** with active width-8 drafting across `batch=1, 2, 4, 6, 8`.
 * Full machine-readable benchmark receipt: [`benchmarks/gb10-nvfp4-draft-20261129.json`](benchmarks/gb10-nvfp4-draft-20261129.json).
 
+### Fine-Tuned Derivative Validation (`Blackfrost-AI/Zero-Cool-Mini`)
+
+The exact same export pipeline (`MODEL_SOURCE=/path/to/checkpoint`) was also validated on Blackfrost AI's fine-tuned `inkling2_loop` derivative **`Zero-Cool-Mini`** (reusing the warm Triton/b12x cache, all 142 forwards compiled in **119.4 s** and warm-booted in **16 s**):
+
+| Metric | `Inkling-2-Mini-Derisked` | **`Zero-Cool-Mini` (Fine-Tuned)** |
+| :--- | ---: | ---: |
+| **Warm boot** | `18 s` | **`16 s`** |
+| **Peak single-stream code decode** | `69.3 tok/s` | **`76.0 tok/s`** (`n=1` code) / `65.1` (300t temp 0) |
+| **Temp 0 / Temp 1 short median** | `49.1` / `45.0 tok/s` | **`47.0` / `45.0 tok/s`** |
+| **Tool calling (`get_weather`, Tokyo)** | `63.4 tok/s` | **`68.0 tok/s`** (`0.28 s` TTFT, PASS) |
+| **~10k prompt prefill / decode** | `4,116` / `44.0 tok/s` | **`4,110` / `54.2 tok/s`** |
+| **~56k needle prefill / decode** | `3,704` / `55.1 tok/s` | **`3,684` / `56.4 tok/s`** (exact recall PASS) |
+| **Concurrency `n=8` aggregate** | `125.9 – 139.6 tok/s` | **`126.0 – 126.2 tok/s`** (`83%` W8 @ `batch=8`) |
+| **DSpark depth-1 acceptance** | `69.6%` | **`67.7%`** (`2,729 / 4,033`, minimal drift) |
+
+* Receipt: [`benchmarks/gb10-zero-cool-mini-20261129.json`](benchmarks/gb10-zero-cool-mini-20261129.json).
+
 ---
 
-## 5. Optional Tuning Knobs
+## 5. Persistent Service Deployment (`systemd --user`)
+
+To keep the native Rust `flare` server running across logins and reboots:
+
+```bash
+# 1. Copy and customize the example unit (set CORE_PATH, --host, --port, --served-model-name)
+mkdir -p ~/.config/systemd/user
+cp recipes/dgx-spark-inkling2-mini-derisked/systemd/flare-inkling2-mini.service.example \
+   ~/.config/systemd/user/flare-inkling2-mini.service
+$EDITOR ~/.config/systemd/user/flare-inkling2-mini.service
+
+# 2. Enable user lingering (so the unit starts automatically on boot) and start it
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now flare-inkling2-mini.service
+systemctl --user status flare-inkling2-mini.service
+```
+
+---
+
+## 6. Optional Tuning Knobs
 
 | Goal | Flag | Effect |
 | :--- | :--- | :--- |
@@ -180,13 +217,15 @@ All measurements were taken on a single **NVIDIA DGX Spark (GB10, `sm_121`)** se
 
 ---
 
-## 6. Files in This Folder
+## 7. Files in This Folder
 
-* [`README.md`](README.md) — Full setup, architecture rationale, and benchmark documentation
+* [`README.md`](README.md) — Full setup, architecture rationale, persistence guide, and benchmark documentation
 * [`export.sh`](export.sh) — Parameterized AOT export script (`NVFP4` draft + Markov heads)
 * [`serve.sh`](serve.sh) — Parameterized pure-Rust `flare run` launch wrapper
 * [`bench.py`](bench.py) — Stdlib-only single-stream, tool-call, 10k/56k needle, and concurrency (`1 → 8`) benchmark suite
-* [`benchmarks/gb10-nvfp4-draft-20261129.json`](benchmarks/gb10-nvfp4-draft-20261129.json) — Machine-readable GB10 benchmark receipt
+* [`systemd/flare-inkling2-mini.service.example`](systemd/flare-inkling2-mini.service.example) — Reboot-persistent `systemd --user` service template
+* [`benchmarks/gb10-nvfp4-draft-20261129.json`](benchmarks/gb10-nvfp4-draft-20261129.json) — Machine-readable GB10 benchmark receipt (`Inkling-2-Mini-Derisked`)
+* [`benchmarks/gb10-zero-cool-mini-20261129.json`](benchmarks/gb10-zero-cool-mini-20261129.json) — Machine-readable GB10 benchmark receipt (`Zero-Cool-Mini` fine-tuned derivative)
 
 ## Attribution & License
 
