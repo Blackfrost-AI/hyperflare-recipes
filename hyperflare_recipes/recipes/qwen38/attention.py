@@ -489,7 +489,7 @@ class PreparedAttention:
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
         # run the same kernels serially.
         self.sparse = None
-        if (not cache_only and "k_scale" not in weights and (use_sharded or not concurrent)
+        if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
                 and sm103.is_sm103(source.device)
                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,

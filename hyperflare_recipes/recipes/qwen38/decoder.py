@@ -1076,8 +1076,9 @@ class PreparedDecoder:
             self.context_capture.shape, torch.bfloat16, self.context_capture.device)
 
     def _capture_context_layer(
-        self, capture, layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor | None = None, *, mixed: bool = False
+        self, capture, layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor | None = None
     ):
+        mixed = self.capture_mixed_input
         hidden_size = self.geometry.hidden_size
         column = self.context_layers.index(layer_index) * hidden_size
         _, indices, _ = capture
@@ -1107,8 +1108,9 @@ class PreparedDecoder:
 
     def _capture_context_layer_sharded(
         self, capture, sharded_slots: dict[int, torch.Tensor],
-        layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor, *, mixed: bool = False
+        layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor
     ) -> None:
+        mixed = self.capture_mixed_input
         hidden_size = self.geometry.hidden_size
         _, indices, live = capture
         st = self.shard_tokens
@@ -1337,7 +1339,7 @@ class PreparedDecoder:
         p_ag_a = cr_ag_0_1.start(mixed_a_sh)
         mixed_b_sh, attn_inj_b = attn_hc1.mix_runtime(res_b, None)
         if self.capture_mixed_input and 0 in self.context_layers:
-            self._capture_context_layer_sharded(capture, sharded_ctx_slots, 0, mixed_a_sh, mixed_b_sh, mixed=True)
+            self._capture_context_layer_sharded(capture, sharded_ctx_slots, 0, mixed_a_sh, mixed_b_sh)
         attn_a_full = cr_ag_0_1.finish(p_ag_a, mixed_b_sh)
         pending_prev_b = None
 
@@ -1358,7 +1360,7 @@ class PreparedDecoder:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
                     mixed_b_sh, _ = attn_hc.mix_runtime(res_b, norm_b)
                     if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh, mixed=True)
+                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                 else:
                     ag_b_deps = (attn_a_full, mixed_b_sh)
@@ -1382,7 +1384,7 @@ class PreparedDecoder:
                             self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
                         mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
                         if self.capture_mixed_input and (index - 1) in self.context_layers:
-                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh, mixed=True)
+                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
                         ag_b_deps = (gathered_a, mixed_b_sh)
                         pending_prev_b = None
                     else:
@@ -1404,7 +1406,7 @@ class PreparedDecoder:
                             self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
                         mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
                         if self.capture_mixed_input and (index - 1) in self.context_layers:
-                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh, mixed=True)
+                            self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
                         ag_b_deps = (prev_mlp_b, mixed_b_sh)
                         pending_prev_b = None
                     else:
@@ -1479,7 +1481,7 @@ class PreparedDecoder:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
                     mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
                     if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh, mixed=True)
+                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1516,7 +1518,7 @@ class PreparedDecoder:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
                     mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
                     if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh, mixed=True)
+                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
                     ag_b_deps = (gathered_a, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1548,7 +1550,7 @@ class PreparedDecoder:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
                     mixed_b_sh, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
                     if self.capture_mixed_input and (index - 1) in self.context_layers:
-                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh, mixed=True)
+                        self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, mixed_a_sh, mixed_b_sh)
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1680,7 +1682,7 @@ class PreparedDecoder:
                     pending_prev = None
                 mixed_b, _ = attn_hc.mix_runtime(res_b, norm_b)
                 if self.capture_mixed_input and (index - 1) in self.context_layers:
-                    self._capture_context_layer(capture, index - 1, mixed_a, mixed_b, mixed=True)
+                    self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
                 attention(mixed_b, qsa_b)
                 return residual, None
             if self.last_layer_single_row_tail and index == last_layer:
@@ -1707,7 +1709,7 @@ class PreparedDecoder:
                     pending_prev = None
                 mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
                 if self.capture_mixed_input and (index - 1) in self.context_layers:
-                    self._capture_context_layer(capture, index - 1, mixed_a, mixed_b, mixed=True)
+                    self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
                 if has_row_gather:
                     stage_b = attention.pre_gather_runtime(mixed_b, qsa_b)
                     out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(out_a,))
@@ -1771,7 +1773,7 @@ class PreparedDecoder:
                 pending_prev = None
             mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
             if self.capture_mixed_input and (index - 1) in self.context_layers:
-                self._capture_context_layer(capture, index - 1, mixed_a, mixed_b, mixed=True)
+                self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
             if not is_qsa:
                 out_b = attention(mixed_b, metadata=gdn_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
@@ -1872,7 +1874,7 @@ class PreparedDecoder:
                 else:
                     mixed, injection = attn_hc.mix_runtime(residual, normalized)
                 if self.capture_mixed_input and (index - 1) in self.context_layers:
-                    self._capture_context_layer(capture, index - 1, mixed, mixed=True)
+                    self._capture_context_layer(capture, index - 1, mixed)
                 if mlp_hc is None:
                     attention(mixed, runtime.qsa)
                     normalized = None

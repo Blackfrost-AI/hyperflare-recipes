@@ -188,7 +188,10 @@ class QwenWeightLoader(DirectWeightLoader):
         }
         k_scale_name = f"{prefix}.k_proj.k_scale"
         v_scale_name = f"{prefix}.v_proj.v_scale"
-        if k_scale_name in self._sources:
+        has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
+        if has_k != has_v:
+            raise CheckpointError(f"{prefix}: k_proj.k_scale and v_proj.v_scale must be paired")
+        if has_k:
             import torch
             from ignition.preparation.persistent import persistent_copy
 

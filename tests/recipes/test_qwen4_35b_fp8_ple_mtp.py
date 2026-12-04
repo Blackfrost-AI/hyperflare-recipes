@@ -454,6 +454,14 @@ def test_load_qsa_projections_validates_kv_scales_and_sm103_disables_unscaled_sp
     with pytest.raises(CheckpointError, match="finite and positive"):
         nan_scale.load_qsa_projections(prefix)
 
+    lone_k = _FakeLoader({f"{prefix}.k_proj.k_scale": torch.tensor([0.25], dtype=torch.float32)})
+    with pytest.raises(CheckpointError, match="paired"):
+        lone_k.load_qsa_projections(prefix)
+
+    lone_v = _FakeLoader({f"{prefix}.v_proj.v_scale": torch.tensor([0.5], dtype=torch.float32)})
+    with pytest.raises(CheckpointError, match="paired"):
+        lone_v.load_qsa_projections(prefix)
+
     valid = _FakeLoader({
         f"{prefix}.k_proj.k_scale": torch.tensor([0.25], dtype=torch.float32),
         f"{prefix}.v_proj.v_scale": torch.tensor([0.5], dtype=torch.float32),
@@ -461,6 +469,83 @@ def test_load_qsa_projections_validates_kv_scales_and_sm103_disables_unscaled_sp
     proj = valid.load_qsa_projections(prefix)
     assert proj["k_scale"].item() == pytest.approx(0.25)
     assert proj["v_scale"].item() == pytest.approx(0.5)
+
+    # Verify SM103 PreparedAttention disables unscaled PreparedSparseAttention when k_scale or v_scale is present.
+    from unittest.mock import patch
+    from hyperflare_recipes.recipes.qwen38 import attention as qsa_attn
+
+    def _build_prepared(weights_dict):
+        source = torch.zeros(1, 2048, dtype=torch.bfloat16)
+        module = SimpleNamespace(
+            config=SimpleNamespace(rms_norm_eps=1e-6),
+            num_heads=16,
+            num_key_value_heads=2,
+            q_norm=torch.nn.RMSNorm(256, eps=1e-6),
+            k_norm=torch.nn.RMSNorm(256, eps=1e-6),
+            indexer=SimpleNamespace(
+                q_layernorm=SimpleNamespace(weight=torch.ones(128)),
+                k_layernorm=SimpleNamespace(weight=torch.ones(128)),
+            ),
+        )
+        state = SimpleNamespace(
+            __dataclass_fields__={"main_k_cache": None, "main_v_cache": None, "raw_k_ring": None},
+            main_k_cache=torch.zeros(2, 64, 2, 256, dtype=torch.float8_e4m3fn),
+            main_v_cache=torch.zeros(2, 64, 2, 256, dtype=torch.float8_e4m3fn),
+            raw_k_ring=torch.zeros(2, 16, 128, dtype=torch.bfloat16),
+        )
+        metadata = SimpleNamespace(
+            main_block_table=torch.zeros(1, 1, dtype=torch.int32),
+            compressed_block_table=torch.zeros(1, 1, dtype=torch.int32),
+            raw_state_slot_ids=torch.zeros(1, dtype=torch.int32),
+            request_ids=torch.full((1,), -1, dtype=torch.int32),
+            rope_positions=torch.zeros(1, dtype=torch.int32),
+            query_positions=torch.zeros(1, dtype=torch.int32),
+            slot_mapping=torch.full((1,), -1, dtype=torch.int32),
+            sequence_lengths=torch.zeros(1, dtype=torch.int32),
+            query_start_loc=torch.zeros(2, dtype=torch.int32),
+            num_accepted_tokens=torch.zeros(1, dtype=torch.int32),
+            is_prefilling=torch.zeros(1, dtype=torch.bool),
+        )
+        scratch = SimpleNamespace(
+            projected_qkv=torch.zeros(1, 9216, dtype=torch.bfloat16),
+            projected_index=torch.zeros(1, 640, dtype=torch.bfloat16),
+            projected_v=torch.zeros(1, 512, dtype=torch.bfloat16),
+            query=torch.zeros(1, 16, 256, dtype=torch.bfloat16),
+            key=torch.zeros(1, 2, 256, dtype=torch.bfloat16),
+            gated=torch.zeros(1, 4096, dtype=torch.bfloat16),
+            output=torch.zeros(1, 2048, dtype=torch.bfloat16),
+            attended=torch.zeros(1, 16, 256, dtype=torch.bfloat16),
+            selected_positions=torch.zeros(1, 2048, dtype=torch.int32),
+            partial=torch.zeros(1),
+            partial_lse=torch.zeros(1),
+        )
+        rotary = SimpleNamespace(cos=torch.ones(128, 64), sin=torch.zeros(128, 64))
+        fake_plan = SimpleNamespace(request=lambda **kw: ("req", kw), scratch_specs=lambda: ())
+        fake_writer = SimpleNamespace(request=lambda **kw: ("wreq", kw))
+        with (
+            patch.object(qsa_attn, "QuantizedProjection", return_value=SimpleNamespace()),
+            patch.object(qsa_attn, "UnquantizedProjection", return_value=SimpleNamespace()),
+            patch.object(qsa_attn, "persistent_copy", side_effect=lambda t: t),
+            patch.object(qsa_attn.qsa, "Caps", return_value=SimpleNamespace()),
+            patch.object(qsa_attn.qsa, "invocation_from_tensors", return_value=SimpleNamespace()),
+            patch.object(qsa_attn.qsa, "plan", return_value=fake_plan),
+            patch.object(qsa_attn.paged_kv_write, "Caps", return_value=SimpleNamespace()),
+            patch.object(qsa_attn.paged_kv_write, "plan", return_value=fake_writer),
+            patch.object(qsa_attn.qsa_fixtures, "input_factory", return_value=lambda: None),
+            patch.object(qsa_attn, "declare"),
+            patch.object(qsa_attn, "register_finalizer"),
+            patch.object(qsa_attn.sm103, "is_sm103", return_value=True),
+            patch.object(qsa_attn, "PreparedSparseAttention", return_value="SM103_SPARSE"),
+        ):
+            return qsa_attn.PreparedAttention(
+                module, weights_dict, source, scratch, state, metadata, rotary,
+                shard=TensorParallelShard(0, 1), workspace=None, session=SimpleNamespace(), name="qsa0",
+            )
+
+    base_weights = {"qkv_proj": object(), "indexer.index_qk_proj": object(), "o_proj": object()}
+    assert _build_prepared(base_weights).sparse == "SM103_SPARSE"
+    assert _build_prepared({**base_weights, "k_scale": torch.ones(1)}).sparse is None
+    assert _build_prepared({**base_weights, "v_scale": torch.ones(1)}).sparse is None
 
 
 def test_qwen4_dflash2_is_causal_and_mixed_input_context_capture():
@@ -487,29 +572,32 @@ def test_qwen4_dflash2_is_causal_and_mixed_input_context_capture():
 
     ma = torch.arange(8, dtype=torch.bfloat16).view(2, h)
     mb = torch.arange(8, 16, dtype=torch.bfloat16).view(2, h)
-    dec._capture_context_layer((None, None, None), 23, ma, mb, mixed=True)
+    dec.capture_mixed_input = True
+    dec._capture_context_layer((None, None, None), 23, ma, mb)
     kind, col, feat = written.pop()
     assert kind == "full" and col == h
     assert torch.equal(feat, torch.cat((ma, mb), dim=0))
 
     idx = torch.tensor([3, 0], dtype=torch.int64)
-    dec._capture_context_layer((None, idx, None), 19, ma, mb, mixed=True)
+    dec._capture_context_layer((None, idx, None), 19, ma, mb)
     kind, col, feat = written.pop()
     assert kind == "sel" and col == 0
     assert torch.equal(feat, torch.stack((mb[1], ma[0]), dim=0))
 
+    dec.capture_mixed_input = False
     four_stream = torch.arange(32, dtype=torch.bfloat16).view(2, 4 * h)
-    dec._capture_context_layer((None, None, None), 19, four_stream, mixed=False)
+    dec._capture_context_layer((None, None, None), 19, four_stream)
     kind, col, feat = written.pop()
     assert kind == "full" and col == 0
     assert torch.equal(feat, four_stream.view(2, 4, h).mean(dim=1))
 
+    dec.capture_mixed_input = True
     dec.shard_tokens = 2
     dec.half_tokens = 2
     dec.shard_rows_a = torch.tensor([0, 1], dtype=torch.int64)
     dec.shard_rows_b = torch.tensor([2, 3], dtype=torch.int64)
     slots = {}
-    dec._capture_context_layer_sharded((None, None, None), slots, 19, ma, mb, mixed=True)
+    dec._capture_context_layer_sharded((None, None, None), slots, 19, ma, mb)
     assert torch.equal(slots[19], torch.cat((ma, mb), dim=0))
 
     dec.layers = [None] * 40
@@ -518,3 +606,69 @@ def test_qwen4_dflash2_is_causal_and_mixed_input_context_capture():
     bad_draft = SimpleNamespace(target_layers=(39,), attention=SimpleNamespace(window=2048))
     with pytest.raises(ValueError, match="following decoder layer"):
         dec.capture_context(None, bad_draft)
+
+
+def test_dflash2_attention_is_causal_defaults_false_for_configs_without_attribute():
+    from unittest.mock import patch
+    from hyperflare_recipes.components import dflash2
+
+    seen_causal = []
+
+    class _FakeFunc:
+        def functional(self, **kwargs):
+            return self
+
+    def _fake_paged(*args, **kwargs):
+        seen_causal.append(kwargs["causal"])
+        return _FakeFunc()
+
+    def _make_args(cfg):
+        weights = SimpleNamespace(qkv=object(), query_norm=torch.ones(4), key_norm=torch.ones(4), output=object())
+        source = torch.zeros(4, 16, dtype=torch.bfloat16)
+        scratch = SimpleNamespace(
+            block_size=8, qkv=torch.zeros(4, 16), key=torch.zeros(4, 4), value=torch.zeros(4, 4),
+            window_key=torch.zeros(64, 4), window_value=torch.zeros(64, 4),
+            query=torch.zeros(4, 4), attended=torch.zeros(4, 2, 2), partial=torch.zeros(4, 16),
+            output=torch.zeros(4, 16),
+        )
+        metadata = SimpleNamespace(lengths=torch.ones(1, dtype=torch.int32), query_start_loc=torch.zeros(2, dtype=torch.int32))
+        pool = SimpleNamespace(reserved_region=lambda _: torch.zeros(1))
+        return weights, source, cfg, scratch, metadata, pool
+
+    # Muse Spark-style DraftConfig without an is_causal attribute.
+    cfg_no_attr = SimpleNamespace(attention=SimpleNamespace(window=64), text={"rms_norm_eps": 1e-6, "hidden_size": 16})
+    cfg_causal = SimpleNamespace(attention=SimpleNamespace(window=64), text={"rms_norm_eps": 1e-6, "hidden_size": 16}, is_causal=True)
+
+    with patch.object(dflash2, "prepare_projection", return_value=_FakeFunc()),          patch.object(dflash2, "_norm", return_value=lambda x: x),          patch.object(dflash2, "_inverse", return_value=torch.ones(2)),          patch.object(dflash2, "PreparedWindowStaging", return_value=_FakeFunc()),          patch.object(dflash2, "persistent_copy", side_effect=lambda t: t),          patch.object(dflash2, "PreparedPagedAttention", side_effect=_fake_paged),          patch.object(dflash2, "PreparedAllReduce", return_value=_FakeFunc()):
+        for cfg in (cfg_no_attr, cfg_causal):
+            weights, source, c, scratch, metadata, pool = _make_args(cfg)
+            dflash2.DraftAttention(0, weights, source, c, None, scratch, metadata, pool,
+                                   runtime=None, coordinator=None, session=None, name="d0", workspace=None)
+            buffers = SimpleNamespace(zeros=lambda shape, dtype: torch.zeros(shape, dtype=dtype))
+            dflash2.PooledDraftAttention(0, weights, source, c, None, scratch, metadata, pool,
+                                         runtime=None, coordinator=None, session=None, name="p0",
+                                         workspace=None, buffers=buffers)
+
+    assert seen_causal == [False, False, True, True]
+
+
+def test_fp8_ple_table_layout_accepts_scalar_scale_shape_and_rejects_block_scale_plane(tmp_path):
+    from unittest.mock import patch
+    from hyperflare_recipes.recipes.qwen38 import ple
+
+    g = QWEN4_35B_GEOMETRY
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))
+    manifest = SimpleNamespace(
+        snapshot=tmp_path,
+        geometry=g,
+        quantization={f"{ple.PLE_PREFIX}.ngram_embedding": {"quant_algo": "FP8"}},
+        tensors={f"{ple.PLE_PREFIX}.ngram_embedding.weight_scale": None},
+    )
+    ok_layout = SimpleNamespace(weight_shape=(g.ple_table_rows, g.ple_embedding_width), weight_scale_shape=(1,))
+    bad_layout = SimpleNamespace(weight_shape=(g.ple_table_rows, g.ple_embedding_width), weight_scale_shape=(g.ple_table_rows, 16))
+    with patch.object(ple, "_caps", return_value=SimpleNamespace()),          patch.object(ple, "_read_small", return_value=torch.ones(1)),          patch.object(ple.ple_embedding, "compute_geometry", return_value=SimpleNamespace()),          patch.object(ple.ple_embedding, "storage_layout", return_value=ok_layout):
+        _, layout = ple.table_layout(manifest, "cpu")
+        assert layout is ok_layout
+    with patch.object(ple, "_caps", return_value=SimpleNamespace()),          patch.object(ple, "_read_small", return_value=torch.ones(1)),          patch.object(ple.ple_embedding, "compute_geometry", return_value=SimpleNamespace()),          patch.object(ple.ple_embedding, "storage_layout", return_value=bad_layout):
+        with pytest.raises(ValueError, match="scale plane"):
+            ple.table_layout(manifest, "cpu")

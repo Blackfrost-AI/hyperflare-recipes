@@ -42,7 +42,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
-from .draft_config import QWEN4_35B_WEIGHT_BYTES, WEIGHT_BYTES
+from .draft_config import draft_spec
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
@@ -203,8 +203,6 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     draft_snapshot = None
     if speculation is not None and speculation.method == "dflash2":
         from huggingface_hub import snapshot_download
-        from .draft_config import draft_spec
-
         spec = draft_spec(geometry)
         draft_repo, draft_rev = spec.repository, spec.revision
         draft_snapshot = Path(snapshot_download(
@@ -340,7 +338,7 @@ RECIPE = Recipe(
             1: _costs(142_821_120, 69_632, _GRAPH_BYTES[1] + (1 << 30), speculating=False),
             2: _costs(71_632_640, 36_864, _GRAPH_BYTES[2] + (1 << 30), speculating=False),
             4: _costs(36_235_008, 36_864, _GRAPH_BYTES[4] + (1 << 30), speculating=False),
-        }), draft_bytes=WEIGHT_BYTES, label="DFlash2", mixed_prefill=False),
+        }), draft_bytes=draft_spec(QWEN38_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
     image_bytes=32 << 20,
@@ -405,7 +403,7 @@ QWEN4_35B_RECIPE = Recipe(
             1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10),
             2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10),
             4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4] + (1 << 30), speculating=False, target_layers=10),
-        }), draft_bytes=QWEN4_35B_WEIGHT_BYTES, label="DFlash2", mixed_prefill=False),
+        }), draft_bytes=draft_spec(QWEN4_35B_GEOMETRY).weight_bytes, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,
     image_bytes=32 << 20,

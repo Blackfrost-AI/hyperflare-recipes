@@ -61,7 +61,7 @@ from .checkpoint_schema import (
     MODEL_ID,
     REVISION,
 )
-from .geometry import QWEN38_GEOMETRY, QwenGeometry
+from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
 from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
@@ -211,9 +211,7 @@ class PreparationConfig(BasePreparationConfig):
         if type(self.mixed_prefill) is not bool:
             raise TypeError("mixed_prefill must be a boolean")
         world_size = 1 if self.devices is None else len(self.devices)
-        from .recipe import QWEN4_35B_RECIPE, RECIPE
-
-        active_recipe = QWEN4_35B_RECIPE if self.geometry.name == "qwen4_35b" else RECIPE
+        active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
         minimum_snapshot = (active_recipe.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
             if self.mtp and self.speculative_method == "dflash2" else
             HybridStateLayout.build(
