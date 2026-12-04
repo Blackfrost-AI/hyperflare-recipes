@@ -194,14 +194,13 @@ def _validate_config(config: dict) -> QwenGeometry:
         for name, recipe in expected.items():
             if not geometry.strict_frontend_hashes and name not in actual:
                 if (name.endswith(".experts") and not name.startswith("mtp.")) or name == ple_key:
-                    pass
-                else:
-                    continue
+                    raise CheckpointError(f"missing required quantization declaration for {name}")
+                continue
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
                 if name.startswith("mtp.") and fmt == "nvfp4_csf":
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
-            elif name == f"{qwen38.PLE_PREFIX}.ngram_embedding":
+            elif name == ple_key:
                 ple_entry = actual.get(name)
                 valid_fp8_ple = (
                     not geometry.strict_frontend_hashes

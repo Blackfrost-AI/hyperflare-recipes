@@ -12,16 +12,27 @@ from ignition.preparation.scratch import planned_scratch
 from .resources import candidate_inputs
 
 
+_SMALL_VRAM_HISTORY_PAGES = 4096  # 256K tokens (64-tok pages) to bound autotune VRAM on <=36 GiB GPUs.
+
+
 class QSABenchmarkInputs:
-    def __init__(self, caps, binding, dynamic):
+    def __init__(self, caps, binding, dynamic, *, max_history_pages: int | None = None):
         rows = dynamic["query"].shape[0]
         active = min(rows, caps.max_batch)
         width = (rows + active - 1) // active
         suffix_pages = (width + caps.main_page_size - 1) // caps.main_page_size
-        history_pages = min((caps.max_seq_len - width) // caps.main_page_size,
-                            caps.num_main_cache_pages - active * suffix_pages,
-                            caps.num_compressed_cache_pages - active * suffix_pages,
-                            4096)  # Cap at 256K tokens (64-tok pages) to bound autotune VRAM on 1M-context models.
+        device = dynamic["query"].device
+        if max_history_pages is None and device.type == "cuda":
+            if torch.cuda.get_device_properties(device).total_memory <= (36 << 30):
+                max_history_pages = _SMALL_VRAM_HISTORY_PAGES
+        bounds = [
+            (caps.max_seq_len - width) // caps.main_page_size,
+            caps.num_main_cache_pages - active * suffix_pages,
+            caps.num_compressed_cache_pages - active * suffix_pages,
+        ]
+        if max_history_pages is not None:
+            bounds.append(max_history_pages)
+        history_pages = min(bounds)
         if history_pages < 0:
             raise ValueError("QSA benchmark page capacity cannot hold the active request intervals")
         pages = history_pages + active * suffix_pages

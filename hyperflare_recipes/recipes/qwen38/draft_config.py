@@ -3,6 +3,8 @@
 
 """Pinned DFlash2 draft and the Flash Next target feature geometry."""
 
+from dataclasses import dataclass
+
 REPOSITORY = "incoai/Qwen3.8-Flash-Next-DFlash2"
 REVISION = "a22a1744e85c17364dcc54a6a420af7135d4c7f6"
 WEIGHT_BYTES = 1_206_140_008
@@ -28,12 +30,20 @@ QWEN4_35B_EXPECTED = dict(hidden_size=2048, intermediate_size=6144, num_hidden_l
         target_layer_ids=[19, 23, 27, 31, 35]))
 
 
-def draft_spec(geometry=None):
+@dataclass(frozen=True)
+class DraftSpec:
+    repository: str
+    revision: str
+    weight_bytes: int
+    expected: dict
+
+
+def draft_spec(geometry=None) -> DraftSpec:
     from .geometry import QWEN4_35B_GEOMETRY
 
     if geometry is not None and geometry.name == QWEN4_35B_GEOMETRY.name:
-        return QWEN4_35B_REPOSITORY, QWEN4_35B_REVISION, QWEN4_35B_WEIGHT_BYTES, QWEN4_35B_EXPECTED
-    return REPOSITORY, REVISION, WEIGHT_BYTES, EXPECTED
+        return DraftSpec(QWEN4_35B_REPOSITORY, QWEN4_35B_REVISION, QWEN4_35B_WEIGHT_BYTES, QWEN4_35B_EXPECTED)
+    return DraftSpec(REPOSITORY, REVISION, WEIGHT_BYTES, EXPECTED)
 
 
 def load(snapshot, *, geometry=None):
@@ -41,6 +51,5 @@ def load(snapshot, *, geometry=None):
     from .geometry import QWEN38_GEOMETRY
 
     g = QWEN38_GEOMETRY if geometry is None else geometry
-    _, _, _, expected = draft_spec(g)
     return DFlash2Config.load(snapshot, target_hidden=g.hidden_size, target_vocabulary=g.vocab_size,
-                              target_layers=g.num_hidden_layers, expected=expected)
+                              target_layers=g.num_hidden_layers, expected=draft_spec(g).expected)

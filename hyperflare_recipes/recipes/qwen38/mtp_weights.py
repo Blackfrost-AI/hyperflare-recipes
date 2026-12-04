@@ -13,7 +13,7 @@ import json
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.vocabulary import _E2M1_BOUNDS, nvfp4_draft_head
+from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
 from ignition.preparation.checkpoint import CheckpointError
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from .checkpoint_schema import require_transformers_version
@@ -23,95 +23,6 @@ from .moe import QwenMoeWeights, SharedExpertWeights
 from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .weights import QwenWeightLoader, _expert_ids, _expert_scale_vectors
 from ignition.preparation.rebuild_manifest import weight_container
-
-
-@torch.no_grad()
-def _quantize_bf16_matrix_nvfp4(weight: torch.Tensor, bounds: torch.Tensor, *, chunk: int = 32):
-    """Quantize [E, rows, cols] BF16 experts to modelopt_nvfp4 (uint8, fp8_e4m3fn, fp32 multiplier)."""
-    if weight.ndim != 3 or weight.shape[2] % 16 != 0:
-        raise ValueError(f"expected [E, rows, cols] with cols divisible by 16, got {tuple(weight.shape)}")
-    count, rows, cols = weight.shape
-    device = weight.device
-    values = torch.empty((count, rows, cols // 2), dtype=torch.uint8, device=device)
-    scales = torch.empty((count, rows, cols // 16), dtype=torch.float8_e4m3fn, device=device)
-    gains = torch.empty((count,), dtype=torch.float32, device=device)
-    for start in range(0, count, chunk):
-        stop = min(start + chunk, count)
-        w = weight[start:stop].float()
-        max_abs = w.abs().amax(dim=(1, 2)).clamp_min(1e-12)
-        global_scale = 2688.0 / max_abs
-        blocks = w.view(stop - start, rows, cols // 16, 16)
-        block_max = blocks.abs().amax(dim=-1)
-        scale = ((block_max / 6.0) * global_scale[:, None, None]).clamp(max=448.0).to(torch.float8_e4m3fn)
-        denom = scale.float() / global_scale[:, None, None]
-        scaled = torch.where(denom.unsqueeze(-1) > 0, blocks / denom.unsqueeze(-1), 0.0)
-        mag = scaled.abs()
-        codes = torch.bucketize(mag, bounds).to(torch.uint8)
-        codes = codes | ((scaled < 0).to(torch.uint8) << 3)
-        codes = codes.view(stop - start, rows, cols)
-        values[start:stop] = codes[:, :, 0::2] | (codes[:, :, 1::2] << 4)
-        scales[start:stop] = scale
-        gains[start:stop] = 1.0 / global_scale
-    return values, scales, gains
-
-
-def _quantize_bf16_experts_nvfp4(gate_up: torch.Tensor, down: torch.Tensor, *, hidden_size: int, local: int):
-    """Convert fused HF BF16 MTP experts [E, 2*I, H] (gate, up) and [E, H, I] to prepared NVFP4 A16 weights."""
-    from b12x.moe import fused_moe as moe
-    from b12x.quantization import swizzle_block_scale
-    from ignition.preparation.persistent import persistent_empty
-
-    count = gate_up.shape[0]
-    device = gate_up.device
-    plan = moe.plan_weights(
-        source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
-        activation=moe.ActivationSpec(mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16),
-        geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local),
-    )
-    retained = plan.prepared_format.packing.value == "source_native"
-    alloc = persistent_empty if retained else torch.empty
-    bounds = torch.tensor(_E2M1_BOUNDS, device=device)
-    # Quantize in small chunks to avoid 1+ GiB BF16 copies in the transient pool.
-    w13_p = alloc((count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=device)
-    w2_p = alloc((count, hidden_size, local // 2), dtype=torch.uint8, device=device)
-    s13 = torch.empty((count, 2 * local, hidden_size // 16), dtype=torch.float8_e4m3fn, device=device)
-    s2 = torch.empty((count, hidden_size, local // 16), dtype=torch.float8_e4m3fn, device=device)
-    g13 = torch.empty((count,), dtype=torch.float32, device=device)
-    g2 = torch.empty((count,), dtype=torch.float32, device=device)
-    chunk = 16
-    for start in range(0, count, chunk):
-        stop = min(start + chunk, count)
-        # HF fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
-        w13_c = torch.cat((gate_up[start:stop, local:, :], gate_up[start:stop, :local, :]), dim=1).contiguous()
-        q13, sc13, gn13 = _quantize_bf16_matrix_nvfp4(w13_c, bounds, chunk=chunk)
-        w13_p[start:stop].copy_(q13)
-        s13[start:stop].copy_(sc13)
-        g13[start:stop].copy_(gn13)
-        del w13_c, q13, sc13, gn13
-        w2_c = down[start:stop].contiguous()
-        q2, sc2, gn2 = _quantize_bf16_matrix_nvfp4(w2_c, bounds, chunk=chunk)
-        w2_p[start:stop].copy_(q2)
-        s2[start:stop].copy_(sc2)
-        g2[start:stop].copy_(gn2)
-        del w2_c, q2, sc2, gn2
-
-    g13_t = alloc(g13.shape, dtype=torch.float32, device=device).copy_(g13)
-    g2_t = alloc(g2.shape, dtype=torch.float32, device=device).copy_(g2)
-    scale_alloc = persistent_empty if retained else None
-    packed = moe.PackedWeights(
-        w13=w13_p,
-        w2=w2_p,
-        w13_block_scales=swizzle_block_scale(s13, allocate=scale_alloc),
-        w2_block_scales=swizzle_block_scale(s2, allocate=scale_alloc),
-        w13_global_scales=g13_t,
-        w2_global_scales=g2_t,
-    )
-    del s13, s2, g13, g2
-    prepared = moe.prepare_weights(plan=plan, weights=packed, allocate=persistent_empty)
-    if not retained:
-        del packed, w13_p, w2_p, g13_t, g2_t
-    torch.cuda.empty_cache()
-    return prepared
 
 
 def _global_scales(sources, expert_ids):
@@ -164,27 +75,14 @@ class MTPWeightLoader(QwenWeightLoader):
                     "checkpoint stores fused BF16 MTP routed experts; pass "
                     "--mtp-expert-quantization nvfp4 to quantize them online to NVFP4 W4A16"
                 )
-            first, last = self.shard.partition(g.moe_intermediate_size, alignment=16)
-            local = last - first
-            gate_up = self.load_tensor(f"{prefix}.gate_up_proj", temporary=True)
-            down = self.load_tensor(f"{prefix}.down_proj", temporary=True)
-            all_experts = tuple(ids) == tuple(range(g.num_experts))
-            if not (first == 0 and last == g.moe_intermediate_size and all_experts):
-                if all_experts:
-                    gate = gate_up[:, first:last, :]
-                    up = gate_up[:, g.moe_intermediate_size + first:g.moe_intermediate_size + last, :]
-                    down_sliced = down[:, :, first:last]
-                else:
-                    gate = gate_up[ids, first:last, :]
-                    up = gate_up[ids, g.moe_intermediate_size + first:g.moe_intermediate_size + last, :]
-                    down_sliced = down[ids, :, first:last]
-                gate_up = torch.cat((gate, up), dim=1)
-                down = down_sliced
-                del gate, up, down_sliced
-            result = _quantize_bf16_experts_nvfp4(gate_up, down, hidden_size=g.hidden_size, local=local)
-            del gate_up, down
-            torch.cuda.empty_cache()
-            return result
+            return self.load_bf16_experts_as_nvfp4(
+                prefix,
+                num_experts=g.num_experts,
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=16),
+                expert_ids=ids,
+            )
         fmt, mode = expert_format(self.quantization, prefix)
         if fmt == "nvfp4_csf":
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")

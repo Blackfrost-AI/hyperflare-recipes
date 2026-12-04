@@ -413,6 +413,8 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
     )
     layout = ple_embedding.storage_layout(caps, geometry=geometry)
     if fp8:
+        if getattr(layout, "weight_scale_shape", None) not in (None, (0,)):
+            raise ValueError(f"FP8 PLE layout unexpectedly requested scale plane {layout.weight_scale_shape}")
         if layout.weight_shape != (g.ple_table_rows // world_size, g.ple_embedding_width):
             raise ValueError(
                 f"FP8 PLE checkpoint requires {g.ple_table_planes} planes totaling {g.ple_table_rows} rows"
@@ -536,7 +538,7 @@ class PLETable:
             hashes[target] = list(getattr(self.layout.geometry, name))
         weight_shape = getattr(self.layout, "weight_shape", None)
         caps = self.layout.caps
-        fp8 = getattr(caps, "quant_mode", "nvfp4_group16") == "fp8_e4m3_per_tensor"
+        fp8 = len(self.sources) == 1
         if weight_shape is not None:
             table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
             embedding_width = caps.embedding_dim // caps.head_count

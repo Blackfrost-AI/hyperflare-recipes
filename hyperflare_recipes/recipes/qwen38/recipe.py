@@ -51,7 +51,8 @@ _TARGET_PAGE_LAYERS = 12
 # pages: prepared weight layouts, replicated tensors, operator scratch, graphs, and
 # the CUDA context. They serve every speculation setting.
 _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
-_GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 3072 << 20, 4: 3584 << 20}
+# TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
+_GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
 
 
@@ -72,6 +73,7 @@ class Qwen38Checkpoint(Checkpoint):
     """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
 
     rope_parameters: Mapping[str, object] | None = None
+    bf16_mtp_experts: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,7 +114,10 @@ class Qwen38Parameters(RecipeParameters):
         flag="--mtp-expert-quantization",
         choices=("nvfp4",),
         group="advanced options",
-        scope=ParameterScope.DEPLOYMENT,
+        scope=ParameterScope.DRAFT_WEIGHT,
+        manifest_key="mtp_expert_quantization",
+        requires_speculation=True,
+        default_label="checkpoint precision",
         help="quantize fused BF16 MTP routed experts online to NVFP4 W4A16",
         status_label=lambda v: f"MTP experts {v.upper()}" if v else None,
     )
@@ -143,16 +148,31 @@ class Qwen38Parameters(RecipeParameters):
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
         if self.mtp_expert_quantization is not None and (
-            self.speculation is None or self.speculation.method != "mtp"
+            self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
             raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        checkpoint = context.checkpoint
+        if (
+            self.mtp_expert_quantization == "nvfp4"
+            and isinstance(checkpoint, Qwen38Checkpoint)
+            and checkpoint.bf16_mtp_experts
+            and context.world_size
+        ):
+            g = _geometry_for_context(context)
+            bf16_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 2
+            nvfp4_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 9 // 16
+            weights_bytes = max(1, weights_bytes - (bf16_bytes - nvfp4_bytes) // context.world_size)
+        return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         if (
             _geometry_for_context(context) is QWEN4_35B_GEOMETRY
             and context.world_size == 1
             and context.gpus
-            and min(gpu.free_bytes for gpu in context.gpus) <= (36 << 30)
+            and min(gpu.total_bytes for gpu in context.gpus) <= (36 << 30)
         ):
             headroom_bytes = min(headroom_bytes, 384 << 20)
         return super().adjust_headroom_bytes(headroom_bytes, context)
@@ -185,7 +205,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         from huggingface_hub import snapshot_download
         from .draft_config import draft_spec
 
-        draft_repo, draft_rev, _, _ = draft_spec(geometry)
+        spec = draft_spec(geometry)
+        draft_repo, draft_rev = spec.repository, spec.revision
         draft_snapshot = Path(snapshot_download(
             draft_repo, revision=draft_rev, cache_dir=plan.hub_cache,
             allow_patterns=("config.json", "model.safetensors"),
@@ -230,11 +251,10 @@ def inspect_replacement(metadata, replacement):
         context = serving_context(text, geometry=geometry)
     except CheckpointError as error:
         raise UsageError(str(error)) from error
-    values = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
-    changed = False
+    original = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    values = dict(original)
     if context != geometry.max_position_embeddings:
         values["context"] = context
-        changed = True
     # Host-RAM FP8 PLE tables inflate total checkpoint file size without consuming GPU VRAM,
     # and non-CSF NVFP4 checkpoints need no scale expansion buffer.
     qcfg = raw.get("quantization_config") or {}
@@ -242,19 +262,19 @@ def inspect_replacement(metadata, replacement):
     ple_fp8 = qlayers.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
     l0_exp = qlayers.get("model.language_model.layers.0.mlp.experts") or {}
     is_csf = l0_exp.get("weight_scale_encoding") in ("csf", "csf_32x2_v1")
+    bf16_mtp_experts = geometry is QWEN4_35B_GEOMETRY and bool(qlayers) and "mtp.layers.0.mlp.experts" not in qlayers
     if geometry is QWEN4_35B_GEOMETRY and (ple_fp8 or not is_csf):
-        base = QWEN4_35B_RECIPE.checkpoints[0]
-        ple_bytes = (
-            geometry.ple_table_rows * geometry.ple_embedding_width
-            if ple_fp8
-            else geometry.ple_table_bytes
-        )
+        ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
         values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
-        values["expansion_bytes"] = base.expansion_bytes if is_csf else 0
-        changed = True
-    if not changed:
+        if not is_csf:
+            values["expansion_bytes"] = 0
+    if values == original and not bf16_mtp_experts:
         return None
-    return Qwen38Checkpoint(**values, rope_parameters=MappingProxyType(dict(text["rope_parameters"])))
+    return Qwen38Checkpoint(
+        **values,
+        rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
+        bf16_mtp_experts=bf16_mtp_experts,
+    )
 
 
 def usage(prepared):
@@ -382,9 +402,9 @@ QWEN4_35B_RECIPE = Recipe(
     }),
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(MappingProxyType({
-            1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1], speculating=False, target_layers=10),
-            2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2], speculating=False, target_layers=10),
-            4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4], speculating=False, target_layers=10),
+            1: _costs(74_087_168, 69_632, _GRAPH_BYTES_QWEN4_35B[1] + (1 << 30), speculating=False, target_layers=10),
+            2: _costs(37_223_168, 36_864, _GRAPH_BYTES_QWEN4_35B[2] + (1 << 30), speculating=False, target_layers=10),
+            4: _costs(20_265_728, 36_864, _GRAPH_BYTES_QWEN4_35B[4] + (1 << 30), speculating=False, target_layers=10),
         }), draft_bytes=QWEN4_35B_WEIGHT_BYTES, label="DFlash2", mixed_prefill=False),
     }),
     max_images=4,

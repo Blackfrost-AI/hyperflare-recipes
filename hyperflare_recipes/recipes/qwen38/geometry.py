@@ -111,6 +111,10 @@ class QwenGeometry:
         return self.ple_packed_width + self.ple_scale_width
 
     @property
+    def ple_fp8_bytes(self) -> int:
+        return self.ple_table_rows * self.ple_embedding_width
+
+    @property
     def ple_table_bytes(self) -> int:
         return self.ple_table_rows * self.ple_row_bytes
 

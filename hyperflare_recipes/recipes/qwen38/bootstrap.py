@@ -65,6 +65,7 @@ from .geometry import QWEN38_GEOMETRY, QwenGeometry
 from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
+from .draft_config import draft_spec
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
 from .decoder import DecoderScratch, ModelWeights, PreparedDecoder
@@ -308,10 +309,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
                 online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
                 mtp_expert_quantization=config.mtp_expert_quantization)
             if draft_config is not None:
-                from .draft_config import draft_spec
-
-                draft_repo, draft_revision, _, _ = draft_spec(getattr(manifest, "geometry", None))
-                value["draft"].update(repository=draft_repo, revision=draft_revision, config=draft_config.text)
+                spec = draft_spec(geometry)
+                value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
