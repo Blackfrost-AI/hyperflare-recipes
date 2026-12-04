@@ -793,7 +793,9 @@ class PreparedGDN:
                 module.norm.variance_epsilon, 128 ** -.5, 0., self.recurrent_plan.handle)
             return gated.view(self.tokens, -1), None
         else:
-            recurrence = torch.zeros((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
+            # gdn_prefill_out writes every live row [0, num_tokens) and output_norm
+            # masks inactive rows [num_tokens, self.tokens) without reading them.
+            recurrence = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16,
                                      device=projected.device)
             q, k, v = convolved.split((self.key_heads * 128, self.key_heads * 128, self.value_heads * 128), dim=-1)
             shape, stride, dtype = self.recurrence_scratch
@@ -807,7 +809,11 @@ class PreparedGDN:
         recurrence = recurrence.view(self.tokens, self.value_heads, 128)
         encoded = None
         if self.encoding_layout:
-            encoded = tuple(torch.empty(shape, dtype=dtype, device=projected.device) if index == 0
+            # Values and ScaleRows are written completely by _gated_rms_norm_mxfp8; ScaleMma
+            # has no padding bytes when rows are 128-aligned (groups = value_heads * 4 is 4-aligned).
+            mma_unpadded = self.tokens % 128 == 0
+            encoded = tuple(torch.empty(shape, dtype=dtype, device=projected.device)
+                            if index < 2 or mma_unpadded
                             else torch.full(shape, 127, dtype=dtype, device=projected.device)
                             for index, (shape, dtype) in enumerate(self.encoding_layout))
         gated = self.output_norm(recurrence, z.view_as(recurrence), encoded_bases=encoded,
@@ -820,7 +826,7 @@ class PreparedGDN:
         world_size = getattr(self, "world_size", 1)
         return 10240 // world_size, 6144 // world_size, 16384 // world_size, 96 // world_size
 
-    def _functional(self, source, *, records=None, metadata=None, partitions=None):
+    def project_input_runtime(self, source):
         if not self._functional_ready:
             raise RuntimeError("functional GDN requires completed sequence binding finalization")
         conv_dim, v_dim, qkvz_dim, ba_dim = self._projection_widths()
@@ -838,6 +844,10 @@ class PreparedGDN:
         if qkvz is not None:
             projected, z = qkvz.split((conv_dim, v_dim), dim=-1)
         b, a = ba.chunk(2, dim=-1)
+        return projected, z, a, b, qkvz, ba
+
+    def finish_sequence_runtime(self, projected, z, a, b, *, qkvz=None, ba=None,
+                                records=None, metadata=None, partitions=None):
         if not self._has_partitions:
             if metadata is None:
                 gated, encoded = self._functional_sequence(projected, z, a, b, records=records)
@@ -848,6 +858,7 @@ class PreparedGDN:
             if partitions is None:
                 raise ValueError("functional partitioned GDN requires runtime partitions")
             qkvz = torch.cat((projected, z), dim=-1) if qkvz is None else qkvz
+            conv_dim, v_dim, _, _ = self._projection_widths()
             outputs = []
             for part, sequence in zip(partitions.parts, self.sequences_by_role, strict=True):
                 packed_qkvz, packed_ba = part.gather(qkvz), part.gather(ba)
@@ -860,6 +871,11 @@ class PreparedGDN:
         if encoded is None:
             return self.projections["out_proj"](gated)
         return self.projections["out_proj"](gated, encoded_bases=encoded)
+
+    def _functional(self, source, *, records=None, metadata=None, partitions=None):
+        projected, z, a, b, qkvz, ba = self.project_input_runtime(source)
+        return self.finish_sequence_runtime(projected, z, a, b, qkvz=qkvz, ba=ba,
+                                            records=records, metadata=metadata, partitions=partitions)
 
     def __call__(self, source: torch.Tensor, *, records=None, metadata=None, partitions=None) -> torch.Tensor:
         if getattr(self, "_functional_requested", False):

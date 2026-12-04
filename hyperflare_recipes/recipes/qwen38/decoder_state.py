@@ -163,14 +163,16 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
 @triton.jit
 def _residual_checkpoint(Source, Saved, Rope, SavedRope, Slots, Active, Cu,
                          StateRows, SAVED_STRIDE: tl.constexpr, ROPE_STRIDE: tl.constexpr, BLOCK: tl.constexpr,
-                         SLOTS: tl.constexpr = 4, RESIDUAL: tl.constexpr = 10240):
+                         SLOTS: tl.constexpr = 4, RESIDUAL: tl.constexpr = 10240,
+                         SINGLE_ROW: tl.constexpr = False):
     row, tile = tl.program_id(0), tl.program_id(1)
     channel = tile * BLOCK + tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
     state_row = tl.load(StateRows + slot * 8, (slot >= 0) & (slot < SLOTS), other=0)
     begin, end = tl.load(Cu + row), tl.load(Cu + row + 1)
     active = (tl.load(Active + row) != 0) & (slot >= 0) & (slot < SLOTS) & (end > begin)
-    value = tl.load(Source + (end - 1) * RESIDUAL + channel, active & (channel < RESIDUAL), other=0)
+    src_row = 0 if SINGLE_ROW else (end - 1)
+    value = tl.load(Source + src_row * RESIDUAL + channel, active & (channel < RESIDUAL), other=0)
     tl.store(Saved + state_row * SAVED_STRIDE + channel, value, active & (channel < RESIDUAL))
     if tile == 0:
         axes = tl.arange(0, 4)
@@ -201,7 +203,8 @@ def _rope_delta_checkpoint(Delta, Slots, Active, Cu, Positions, Rope, StateRows,
 def _hidden_checkpoint(Hidden, Saved, Delta, Sample, Slots, Active, Cu, Positions, Rope,
                        StateRows, SAVED_STRIDE: tl.constexpr, DELTA_STRIDE: tl.constexpr,
                        PREFILL: tl.constexpr, POSITION_BLOCK: tl.constexpr, BLOCK: tl.constexpr,
-                       SLOTS: tl.constexpr = 4, HIDDEN: tl.constexpr = 2560):
+                       SLOTS: tl.constexpr = 4, HIDDEN: tl.constexpr = 2560,
+                       SINGLE_ROW: tl.constexpr = False):
     row = tl.program_id(0)
     channel = tl.arange(0, BLOCK)
     slot = tl.load(Slots + row)
@@ -209,7 +212,8 @@ def _hidden_checkpoint(Hidden, Saved, Delta, Sample, Slots, Active, Cu, Position
     valid = (tl.load(Active + row) != 0) & (slot >= 0) & (slot < SLOTS)
     begin, end = tl.load(Cu + row), tl.load(Cu + row + 1)
     valid &= end > begin
-    value = tl.load(Hidden + (end - 1) * HIDDEN + channel, valid & (channel < HIDDEN), other=0)
+    hidden_row = 0 if SINGLE_ROW else (end - 1)
+    value = tl.load(Hidden + hidden_row * HIDDEN + channel, valid & (channel < HIDDEN), other=0)
     tl.store(Sample + row * HIDDEN + channel, value, channel < HIDDEN)
     tl.store(Saved + state_row * SAVED_STRIDE + channel, value, valid & (channel < HIDDEN))
     if PREFILL:
@@ -296,14 +300,16 @@ class PreparedDecoderState:
         self._metadata = compile_kernel(_metadata, args, (rows, 1, 1))
         self._hidden = self._rope_delta = self._residual = None
 
-    def prepare_hidden(self, hidden, sample):
+    def prepare_hidden(self, hidden, sample, *, single_row: bool = False):
+        if single_row and self.rows != 1:
+            raise ValueError("single-row hidden checkpoint requires a single-row prefill state")
         hidden_size = self.pool.layout.geometry.hidden_size
         self._hidden = compile_kernel(_hidden_checkpoint,
             (hidden, self.pool.last_hidden, self.pool.rope_delta, sample, self.inputs.row_slot_ids,
              self.token_state.active, self.gdn.query_start_loc, self.token_state.positions, self.qsa.rope_positions,
              self.inputs.request_state_rows, self.pool.last_hidden.stride(0), self.pool.rope_delta.stride(0),
              self.mode == "prefill", triton.next_power_of_2(self.tokens * 3), triton.next_power_of_2(hidden_size),
-             self.requests.capacity, hidden_size), (self.rows, 1, 1))
+             self.requests.capacity, hidden_size, single_row), (self.rows, 1, 1))
 
     def prepare_rope_delta(self):
         if self.mode != "prefill":
@@ -314,7 +320,9 @@ class PreparedDecoderState:
              self.pool.rope_delta.stride(0), triton.next_power_of_2(self.tokens * 3), self.requests.capacity),
             (self.rows, 1, 1))
 
-    def prepare_residual(self, residual):
+    def prepare_residual(self, residual, *, single_row: bool = False):
+        if single_row and self.rows != 1:
+            raise ValueError("single-row residual checkpoint requires a single-row prefill state")
         if self.pool.layout.speculative_tokens and self.maintain_draft_state:
             residual_width = self.pool.layout.geometry.residual_width
             saved = self.pool.region("target_residual")
@@ -322,7 +330,7 @@ class PreparedDecoderState:
             self._residual = compile_kernel(_residual_checkpoint,
                 (residual, saved, self.qsa.rope_positions, rope, self.inputs.row_slot_ids, self.token_state.active,
                  self.gdn.query_start_loc, self.inputs.request_state_rows, saved.stride(0), rope.stride(0), 1024,
-                 self.requests.capacity, residual_width), (self.rows, triton.cdiv(residual_width, 1024), 1))
+                 self.requests.capacity, residual_width, single_row), (self.rows, triton.cdiv(residual_width, 1024), 1))
 
     def functional(self, *, dynamic_inputs=False):
         if self.gdn is None:
@@ -379,15 +387,21 @@ class PreparedDecoderState:
                 inputs.row_generations[:self.rows], inputs.live_rows)
         device = inputs.token_ids.device
         gdn = DeltaMetadata.allocate(self.rows, device)
-        q = QSAMetadata.allocate(tokens=self.tokens, batch=self.rows,
-            context=inputs.page_tables.shape[1] * 64, device=device)
-        qsa = QSAMetadata(q.main_block_table, q.main_block_table, q.raw_state_slot_ids,
-            q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths,
-            gdn.query_start_loc, gdn.accepted_tokens, q.is_prefilling, q.slot_mapping)
-        qsa.request_ids.fill_(-1)
-        qsa.query_positions.fill_(-1)
-        qsa.rope_positions.fill_(-1)
-        qsa.slot_mapping.fill_(-1)
+        pages = inputs.page_tables.shape[1]
+        block_table = torch.empty((self.rows, pages), dtype=torch.int32, device=device)
+        qsa = QSAMetadata(
+            block_table,
+            block_table,
+            torch.empty((self.rows,), dtype=torch.int64, device=device),
+            torch.full((self.tokens,), -1, dtype=torch.int64, device=device),
+            torch.full((self.tokens,), -1, dtype=torch.int64, device=device),
+            torch.full((self.tokens, 3), -1, dtype=torch.int64, device=device),
+            torch.empty((self.rows,), dtype=torch.int32, device=device),
+            gdn.query_start_loc,
+            gdn.accepted_tokens,
+            torch.empty((self.rows,), dtype=torch.bool, device=device),
+            torch.full((self.tokens,), -1, dtype=torch.int64, device=device),
+        )
         ple = PLEMetadata(inputs.token_ids[:self.tokens], gdn.query_start_loc, history,
             gdn.convolution_slots, gdn.fresh, gdn.accepted_tokens, gdn.num_seqs, gdn.num_tokens)
         values = {f"gdn.{name}": getattr(gdn, name) for name in gdn.__dataclass_fields__}

@@ -301,3 +301,163 @@ def test_sharded_weights_reconstruct_lowrank_axis_and_scratch_preserves_injectio
         rows.priming_arguments(torch.zeros_like(rows.normalized), torch.ones(10240))
     with pytest.raises(ValueError, match="tensor parallelism"):
         hyperconnection.hyperconnection_extents(TensorParallelShard(0, 1), True)
+
+
+def test_combine_norm_and_tiled_combine_down_validate_shape_and_contiguity():
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_combine_norm,
+        launch_tiled_combine_down,
+    )
+
+    tokens = 64
+    state = torch.empty((tokens, 10240), dtype=torch.bfloat16, device="meta")
+    block = torch.empty((tokens, 2560), dtype=torch.bfloat16, device="meta")
+    inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device="meta")
+    gain = torch.empty((10240,), dtype=torch.float32, device="meta")
+    down_w = torch.empty((324, 10240), dtype=torch.bfloat16, device="meta")
+    shared_proj = torch.empty((tokens, 2560), dtype=torch.bfloat16, device="meta")
+    shared_gate = torch.empty((tokens, 1), dtype=torch.bfloat16, device="meta")
+
+    noncontig_state = torch.empty((tokens, 10241), dtype=torch.bfloat16, device="meta")[:, :10240]
+    noncontig_block = torch.empty((tokens, 2561), dtype=torch.bfloat16, device="meta")[:, :2560]
+    noncontig_inj = torch.empty((4, tokens), dtype=torch.bfloat16, device="meta").t()
+    noncontig_gate = torch.empty((tokens, 2), dtype=torch.bfloat16, device="meta")[:, :1]
+
+    cn_grid = (tokens * 4, 1, 1)
+    cn_opts = {"FUSE_MLP": False}
+    cn_fused_opts = {"FUSE_MLP": True}
+
+    with pytest.raises(ValueError, match="multiple-of-4 grid"):
+        launch_combine_norm(state, block, inj, gain, grid=(tokens * 4 + 1, 1, 1), options=cn_opts)
+    with pytest.raises(ValueError, match="state"):
+        launch_combine_norm(state[: tokens - 1], block, inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="state"):
+        launch_combine_norm(noncontig_state, block, inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="block_output"):
+        launch_combine_norm(state, block[: tokens - 1], inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="block_output"):
+        launch_combine_norm(state, noncontig_block, inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="injection logits"):
+        launch_combine_norm(state, block, noncontig_inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="shared_projected and shared_gate"):
+        launch_combine_norm(state, block, inj, gain, grid=cn_grid, options=cn_fused_opts)
+    with pytest.raises(ValueError, match="shared_projected"):
+        launch_combine_norm(
+            state, block, inj, gain, grid=cn_grid, options=cn_fused_opts,
+            shared_projected=shared_proj[: tokens - 1], shared_gate=shared_gate,
+        )
+    with pytest.raises(ValueError, match="shared_projected"):
+        launch_combine_norm(
+            state, block, inj, gain, grid=cn_grid, options=cn_fused_opts,
+            shared_projected=noncontig_block, shared_gate=shared_gate,
+        )
+    with pytest.raises(ValueError, match="shared_gate"):
+        launch_combine_norm(
+            state, block, inj, gain, grid=cn_grid, options=cn_fused_opts,
+            shared_projected=shared_proj, shared_gate=noncontig_gate,
+        )
+
+    spec_plain = (cn_grid, {"FUSE_MLP": False}, (1, 1, 1), {}, 324, tokens)
+    spec_fused = (cn_grid, {"FUSE_MLP": True}, (1, 1, 1), {}, 324, tokens)
+
+    with pytest.raises(ValueError, match="state"):
+        launch_tiled_combine_down(state[: tokens - 1], block, inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="state"):
+        launch_tiled_combine_down(noncontig_state, block, inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="block_output"):
+        launch_tiled_combine_down(state, block[: tokens - 1], inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="block_output"):
+        launch_tiled_combine_down(state, noncontig_block, inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="injection logits"):
+        launch_tiled_combine_down(state, block, noncontig_inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="shared_projected and shared_gate"):
+        launch_tiled_combine_down(state, block, inj, gain, down_w, spec=spec_fused)
+    with pytest.raises(ValueError, match="shared_projected"):
+        launch_tiled_combine_down(
+            state, block, inj, gain, down_w, spec=spec_fused,
+            shared_projected=shared_proj[: tokens - 1], shared_gate=shared_gate,
+        )
+    with pytest.raises(ValueError, match="shared_projected"):
+        launch_tiled_combine_down(
+            state, block, inj, gain, down_w, spec=spec_fused,
+            shared_projected=noncontig_block, shared_gate=shared_gate,
+        )
+    with pytest.raises(ValueError, match="shared_gate"):
+        launch_tiled_combine_down(
+            state, block, inj, gain, down_w, spec=spec_fused,
+            shared_projected=shared_proj, shared_gate=shared_gate[: tokens - 1],
+        )
+
+    # Validate dtypes, injection shape, norm_gain, and down_weight contracts.
+    fp32_state = torch.empty((tokens, 10240), dtype=torch.float32, device="meta")
+    fp32_block = torch.empty((tokens, 2560), dtype=torch.float32, device="meta")
+    bad_inj_shape = torch.empty((tokens, 3), dtype=torch.bfloat16, device="meta")
+    fp32_inj = torch.empty((tokens, 4), dtype=torch.float32, device="meta")
+    bf16_gain = torch.empty((10240,), dtype=torch.bfloat16, device="meta")
+    bad_gain_shape = torch.empty((2560,), dtype=torch.float32, device="meta")
+    bad_down_shape = torch.empty((320, 10240), dtype=torch.bfloat16, device="meta")
+    fp32_down = torch.empty((324, 10240), dtype=torch.float32, device="meta")
+    noncontig_down = torch.empty((10240, 324), dtype=torch.bfloat16, device="meta").t()
+    fp32_gate = torch.empty((tokens, 1), dtype=torch.float32, device="meta")
+
+    with pytest.raises(ValueError, match="state"):
+        launch_combine_norm(fp32_state, block, inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="block_output"):
+        launch_combine_norm(state, fp32_block, inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="injection logits"):
+        launch_combine_norm(state, block, bad_inj_shape, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="injection logits"):
+        launch_combine_norm(state, block, fp32_inj, gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="norm_gain"):
+        launch_combine_norm(state, block, inj, bf16_gain, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="norm_gain"):
+        launch_combine_norm(state, block, inj, bad_gain_shape, grid=cn_grid, options=cn_opts)
+    with pytest.raises(ValueError, match="shared_gate"):
+        launch_combine_norm(
+            state, block, inj, gain, grid=cn_grid, options=cn_fused_opts,
+            shared_projected=shared_proj, shared_gate=fp32_gate,
+        )
+
+    with pytest.raises(ValueError, match="state"):
+        launch_tiled_combine_down(fp32_state, block, inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="injection logits"):
+        launch_tiled_combine_down(state, block, bad_inj_shape, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="norm_gain"):
+        launch_tiled_combine_down(state, block, inj, bf16_gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="down_weight"):
+        launch_tiled_combine_down(state, block, inj, gain, bad_down_shape, spec=spec_plain)
+    with pytest.raises(ValueError, match="down_weight"):
+        launch_tiled_combine_down(state, block, inj, gain, fp32_down, spec=spec_plain)
+    with pytest.raises(ValueError, match="down_weight"):
+        launch_tiled_combine_down(state, block, inj, gain, noncontig_down, spec=spec_plain)
+    with pytest.raises(ValueError, match="shared_gate"):
+        launch_tiled_combine_down(
+            state, block, inj, gain, down_w, spec=spec_fused,
+            shared_projected=shared_proj, shared_gate=fp32_gate,
+        )
+
+
+def test_prepared_hyperconnection_gate_triton_validates_inputs():
+    from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
+
+    gate = object.__new__(PreparedHyperconnectionGate)
+    gate.implementation = "triton_bptr_4acc"
+    gate.rows, gate.rank, gate.hidden, gate.streams = 64, 320, 2560, 4
+    gate.output_shape = (64, 2560)
+    gate.weight = torch.empty((10240, 320), dtype=torch.bfloat16, device="meta")
+
+    good_src = torch.empty((64, 320), dtype=torch.bfloat16, device="meta")
+    good_norm = torch.empty((64, 10240), dtype=torch.bfloat16, device="meta")
+
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((64, 160), dtype=torch.bfloat16, device="meta"), good_norm)
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((320, 64), dtype=torch.bfloat16, device="meta").t(), good_norm)
+    with pytest.raises(ValueError, match="source"):
+        gate(torch.empty((64, 320), dtype=torch.float32, device="meta"), good_norm)
+    with pytest.raises(ValueError, match="normalized"):
+        gate(good_src, torch.empty((64, 5120), dtype=torch.bfloat16, device="meta"))
+    with pytest.raises(ValueError, match="normalized"):
+        gate(good_src, torch.empty((10240, 64), dtype=torch.bfloat16, device="meta").t())
+    with pytest.raises(ValueError, match="normalized"):
+        gate(good_src, torch.empty((64, 10240), dtype=torch.float32, device="meta"))

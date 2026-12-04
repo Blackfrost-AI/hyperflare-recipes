@@ -13,6 +13,14 @@ import torch
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
+from hyperflare_recipes.components.hyperconnection_combine import (
+    launch_combine_norm,
+    launch_tiled_combine_down,
+    supports_tiled_combine_down,
+    supports_triton_combine_norm,
+    warmup_combine_norm,
+    warmup_tiled_combine_down,
+)
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate, PreparedShardedHyperconnectionGate
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
@@ -144,6 +152,7 @@ class PreparedHyperconnection:
         name: str,
         runtime=None,
         coordinator=None,
+        allow_triton_gate: bool = False,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
@@ -208,22 +217,79 @@ class PreparedHyperconnection:
         else:
             self.gate = PreparedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
-                session=session, name=f"{name}.gate")
+                session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
-                             name: str) -> None:
+                             name: str, fuse_mlp: bool = False,
+                             allow_triton_combine_norm: bool = False,
+                             allow_combine_mix: bool = False) -> None:
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
-        caps = hc.Caps(device=self.scratch.normalized.device, max_tokens=self.tokens,
+        combine_tokens = min(self.tokens, following.tokens)
+        device = self.scratch.normalized.device
+        self._triton_combine_norm = None
+        self._triton_combine_norm_mlp = None
+        self._triton_tiled_combine_down = None
+        self._triton_tiled_combine_down_mlp = None
+        if (
+            allow_combine_mix
+            and self.hidden_size == 2560
+            and supports_tiled_combine_down(
+                self.tokens,
+                following.tokens,
+                following.lowrank,
+                following.down.weight,
+                device,
+                has_next_injection=following.injection is not None,
+            )
+        ):
+            spec = warmup_tiled_combine_down(
+                priming_state[:combine_tokens],
+                self.scratch.block_input[:combine_tokens],
+                self.scratch.injection_logits[:combine_tokens],
+                following.norm_gain,
+                following.down.weight,
+                self.scratch.gate_workspace[:combine_tokens],
+                following.scratch.normalized[:combine_tokens],
+                following.scratch.bottleneck[:combine_tokens],
+                eps=following.eps,
+                has_next_injection=following.injection is not None,
+                fuse_mlp=fuse_mlp,
+            )
+            if fuse_mlp:
+                self._triton_tiled_combine_down_mlp = spec
+            else:
+                self._triton_tiled_combine_down = spec
+            return
+        if allow_triton_combine_norm and supports_triton_combine_norm(
+            combine_tokens, device, hidden=self.hidden_size, fuse_mlp=fuse_mlp
+        ):
+            spec = warmup_combine_norm(
+                priming_state[:combine_tokens],
+                self.scratch.block_input[:combine_tokens],
+                self.scratch.injection_logits[:combine_tokens],
+                following.norm_gain,
+                self.scratch.gate_workspace[:combine_tokens],
+                following.scratch.normalized[:combine_tokens],
+                eps=following.eps,
+                fuse_mlp=fuse_mlp,
+            )
+            if fuse_mlp:
+                self._triton_combine_norm_mlp = spec
+            else:
+                self._triton_combine_norm = spec
+            return
+        caps = hc.Caps(device=device, max_tokens=combine_tokens,
                        hidden_size=self.hidden_size, streams=4, lowrank=self.lowrank)
         plan = hc.plan(caps, invocation=FrozenMapping({"operation": "combine_norm",
             "eps": following.eps, "zero_centered": False, "weight_dtype": "float32",
             "output_mode": "provided"}))
-        arguments = (priming_state, self.scratch.block_input, self.scratch.injection_logits,
-                     following.norm_gain, self.scratch.gate_workspace,
-                     following.scratch.normalized[:self.tokens])
+        arguments = (priming_state[:combine_tokens], self.scratch.block_input[:combine_tokens],
+                     self.scratch.injection_logits[:combine_tokens],
+                     following.norm_gain, self.scratch.gate_workspace[:combine_tokens],
+                     following.scratch.normalized[:combine_tokens])
         kwargs = {"eps": following.eps}
         declare(session, (plan.request(name=name,
             prepare_call=lambda state: PreparedCall(run=lambda: state.launch(*arguments, **kwargs)),
@@ -260,8 +326,55 @@ class PreparedHyperconnection:
         return hc.run_combine(residual, block_output, injection, plan=self.plans["combine"], out=combined)
 
     def combine_norm_runtime(self, residual, block_output, injection):
+        triton_cn = getattr(self, "_triton_combine_norm", None)
+        if triton_cn is not None:
+            grid, options = triton_cn
+            return launch_combine_norm(
+                residual, block_output, injection, self.following.norm_gain,
+                grid=grid, options=options,
+            )
         combined = torch.empty_like(residual)
         normalized = torch.empty_like(residual)
         return hc.run_combine_norm(residual, block_output, injection, self.following.norm_gain,
             eps=self.following.eps, zero_centered=False, plan=self.plans["combine_norm"],
             out=(combined, normalized))
+
+    def combine_norm_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        grid, options = self._triton_combine_norm_mlp
+        return launch_combine_norm(
+            residual, routed, injection, self.following.norm_gain,
+            grid=grid, options=options,
+            shared_projected=shared_projected, shared_gate=shared_gate,
+        )
+
+    @property
+    def has_combine_mix(self) -> bool:
+        return getattr(self, "_triton_tiled_combine_down", None) is not None
+
+    @property
+    def has_combine_mix_mlp(self) -> bool:
+        return getattr(self, "_triton_tiled_combine_down_mlp", None) is not None
+
+    def combine_mix_runtime(self, residual, block_output, injection):
+        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+            residual,
+            block_output,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down,
+        )
+        return combined, self.following.gate(bottleneck, normalized), next_injection
+
+    def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+            residual,
+            routed,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down_mlp,
+            shared_projected=shared_projected,
+            shared_gate=shared_gate,
+        )
+        return combined, self.following.gate(bottleneck, normalized), next_injection
