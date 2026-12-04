@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 import json
 from pathlib import Path
 from types import MappingProxyType
@@ -39,6 +39,7 @@ from hyperflare_recipes.parameters import (
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
+    TieredMoeOffloadParameters,
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, REVISION, TEXT_GEOMETRY
 from .draft_config import WEIGHT_BYTES
@@ -82,6 +83,10 @@ class Qwen38Parameters(RecipeParameters):
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
+    )
+    tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
+        offloaded_expert_bytes=67_947_724_800,
+        default_predictor_model="qwen38",
     )
     force_moe_decode_a16: bool = param(
         False,
@@ -161,10 +166,18 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if plan.checkpoint.architecture == QWEN4_35B_GEOMETRY.architecture
         else QWEN38_GEOMETRY
     )
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    if plan.parameters.tiered_moe_offload.enabled:
+        from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+        resolved_offload = TieredMoeAttachment.resolve_parameters(
+            plan.parameters.tiered_moe_offload, model_tag=geometry.name, hub_cache=plan.hub_cache,
+        )
+        prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
     config = PreparationConfig(
-        **common_preparation_kwargs(
-            plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
-        ),
+        **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         draft_snapshot=draft_snapshot,
@@ -308,6 +321,9 @@ QWEN4_35B_RECIPE = Recipe(
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
+        tiered_moe_offload=TieredMoeOffloadParameters(
+            offloaded_expert_bytes=18_119_393_280,
+        ),
     ),
     verification_rows=0,
     ranks=MappingProxyType({

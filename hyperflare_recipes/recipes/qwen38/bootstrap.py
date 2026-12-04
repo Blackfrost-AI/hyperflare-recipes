@@ -134,6 +134,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.shard_hyperconnections
 
     @property
+    def tiered_moe_offload(self):
+        return self.parameters.tiered_moe_offload
+
+    @property
     def mtp(self) -> bool:
         return self.parameters.speculation is not None
 
@@ -283,6 +287,10 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
             shard_hyperconnections=config.shard_hyperconnections)
+        if config.tiered_moe_offload.enabled:
+            from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+            value.update(TieredMoeAttachment.identity_fields_for(config.tiered_moe_offload))
         value["draft"] = None
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,
@@ -387,9 +395,22 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
         transient.enter_context(core_storage.transient())
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+    tiered = TieredMoeAttachment.configure(
+        config.tiered_moe_offload,
+        model_tag=g.name,
+        num_layers=g.num_hidden_layers, num_experts=g.num_experts, hidden_size=g.hidden_size,
+        intermediate_size=g.moe_intermediate_size // shard.world_size, top_k=g.num_experts_per_tok,
+        kernel_cache=config.kernel_cache,
+        s_active_decode=96, s_active_prefill=128,
+        is_sigmoid_router=False, k_dma=2, k_nvme=4,
+    )
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
-        force_moe_decode_a16=config.force_moe_decode_a16)
+        force_moe_decode_a16=config.force_moe_decode_a16,
+        tiered_packer=tiered.packer)
+    tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -504,7 +525,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
-                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization},
+                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **tiered.identity_fields()},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}
@@ -566,6 +588,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 **{name: getattr(vision_inputs, name) for name in vision_inputs.__dataclass_fields__},
                 "frame_index": frame, "submission_sequence": sequence, **completion.buffers(),
                 "sampling_grammar_mask": requests.grammar_mask, "state_pool": state.backing, "memory_capacity": state.memory_capacity}
+            tiered.register_buffers(buffers)
             functions, signatures, decoders, owners = {}, {}, [], []
             speculation = None
             if config.mtp:
@@ -830,6 +853,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 state.memory_capacity[1] = page_capacity
 
         capture_catalog(compile_decoder=compile_decoder, materialize=materialize_cache)
+        tiered_export = tiered.export_kwargs(
+            stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+            serving_graph_names=tuple(graphs.keys()),
+        )
         session.freeze()
         free, total = device_memory_info(device)
         memory = {"weights_bytes": weights.allocated_bytes, "ngram_request_bytes": table.mailbox.host_view.nbytes,
@@ -890,7 +917,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_fixed_width=config.speculative_fixed_width)
         resources = (scoring, weights, table, session, state, requests, inputs, lookahead_inputs, workspaces, rotary,
             cache, final_cache, admission, transfer, features, vision_inputs,
-            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator)
+            functions, compiled_functions, decoders, owners, stream, graph_pool, speculation, mtp_weights, draft_weights, draft_head, draft_config, collective, prefill_collective, vocabulary_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective, coordinator, *tiered.resources())
         report(f"prepared {len(graphs)} graphs with {page_capacity} preparation KV pages")
         from .export import disposable_ranges
 
@@ -904,11 +931,14 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         'draft': 'draft',
         'draft_head': 'head',
     }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+            **tiered_export,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
-                                *((t.data_ptr(), t.nbytes) for t in table.buffers().values())),
+                                *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),
+                                *tiered.zero_ranges()),
             export_events=table.events(), core_data=table if rank == 0 else None,
             resources=resources, server_config=server_config, memory_report=memory, session=session,
             close_resources=(table, *((scoring,) if scoring is not None else ()),
+                             *tiered.close_resources(),
                              *tuple(runtime for runtime in (prefill_collective, hidden_gather_collective, result_collective, shortlist_gather_collective, qsa_decode_gather_collective, qsa_prefill_gather_collective)
                                     if runtime is not None and runtime is not collective),
                              *((vocabulary_collective, collective) if collective is not None else ())))
@@ -916,6 +946,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         torch.cuda.synchronize(device)
         for graph in graphs.values():
             graph.reset()
+        tiered.close()
         session.close()
         table.close()
         raise
