@@ -15,8 +15,32 @@ EXPECTED = dict(hidden_size=2560, intermediate_size=7680, num_hidden_layers=5,
         target_layer_ids=[5, 15, 25, 35, 45]))
 
 
-def load(snapshot):
-    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+QWEN4_35B_REPOSITORY = "RadixArk/Qwen4-35B-A3B-Dflash2"
+QWEN4_35B_REVISION = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
+QWEN4_35B_WEIGHT_BYTES = 790_330_000
 
-    return DFlash2Config.load(snapshot, target_hidden=2560, target_vocabulary=248320,
-                              target_layers=48, expected=EXPECTED)
+# RadixArk SpecForge Qwen3Config metadata sets is_causal=True while DFlash2 runs noncausal block attention.
+QWEN4_35B_EXPECTED = dict(hidden_size=2048, intermediate_size=6144, num_hidden_layers=5, is_causal=True,
+    num_attention_heads=16, num_key_value_heads=2, head_dim=128, vocab_size=248320,
+    rms_norm_eps=1e-6, sliding_window=2048, rope_parameters=dict(rope_type="default", rope_theta=10000000, partial_rotary_factor=1.0, use_fope=False),
+    dflash_config=dict(block_size=8, conv_kernel_size=2, conv_group_size=16,
+        selector_rank=256, selector_top_k=16, mask_token_id=248077,
+        target_layer_ids=[19, 23, 27, 31, 35]))
+
+
+def draft_spec(geometry=None):
+    from .geometry import QWEN4_35B_GEOMETRY
+
+    if geometry is not None and geometry.name == QWEN4_35B_GEOMETRY.name:
+        return QWEN4_35B_REPOSITORY, QWEN4_35B_REVISION, QWEN4_35B_WEIGHT_BYTES, QWEN4_35B_EXPECTED
+    return REPOSITORY, REVISION, WEIGHT_BYTES, EXPECTED
+
+
+def load(snapshot, *, geometry=None):
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from .geometry import QWEN38_GEOMETRY
+
+    g = QWEN38_GEOMETRY if geometry is None else geometry
+    _, _, _, expected = draft_spec(g)
+    return DFlash2Config.load(snapshot, target_hidden=g.hidden_size, target_vocabulary=g.vocab_size,
+                              target_layers=g.num_hidden_layers, expected=expected)

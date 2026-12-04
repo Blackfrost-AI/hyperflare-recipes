@@ -443,9 +443,10 @@ class PreparedAttention:
                     "rope_positions": metadata.rope_positions, "index_query": self.index_query,
                     "raw_index_key": self.index_key}
         self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
+        k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
+        v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
         self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
-            k_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)),
-            v_descale=persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device)))
+            k_descale=k_descale, v_descale=v_descale)
         self.workspace = workspace
 
         def prepare(materialized):

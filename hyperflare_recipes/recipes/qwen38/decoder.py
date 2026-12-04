@@ -1055,8 +1055,9 @@ class PreparedDecoder:
                     inputs.live_rows, completion, frame_index, submission_sequence)
                 self.completion_recorder.prepare()
 
-    def capture_context(self, metadata, draft_config, *, compact_prefill=False):
+    def capture_context(self, metadata, draft_config, *, compact_prefill=False, examples=None):
         from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+        from ignition.preparation.examples import declaration_tensor
 
         if getattr(self, "_functional_requested", False):
             raise RuntimeError("context capture must be configured before functional conversion")
@@ -1068,8 +1069,8 @@ class PreparedDecoder:
         self.context_capture = PreparedContextCapture(metadata,
             self.geometry.hidden_size * len(self.context_layers), draft_config.attention.window,
             compact_prefill=compact_prefill)
-        self.auxiliary = torch.empty(self.context_capture.shape, dtype=torch.bfloat16,
-                                     device=self.context_capture.device)
+        self.auxiliary = declaration_tensor(examples, "dflash.decoder.auxiliary",
+            self.context_capture.shape, torch.bfloat16, self.context_capture.device)
 
     def _capture_context_layer(self, capture, layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor | None = None):
         hidden_size = self.geometry.hidden_size
