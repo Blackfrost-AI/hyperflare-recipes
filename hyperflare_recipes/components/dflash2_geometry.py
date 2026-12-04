@@ -74,6 +74,10 @@ class DFlash2Config:
         return cls(text)
 
     @property
+    def is_causal(self) -> bool:
+        return bool(self.text.get("is_causal", False))
+
+    @property
     def layers(self):
         return self.text["num_hidden_layers"]
 

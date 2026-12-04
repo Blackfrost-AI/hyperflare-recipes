@@ -402,3 +402,88 @@ def test_load_qsa_projections_rejects_unpaired_and_non_positive_kv_scales():
     proj = valid.load_qsa_projections(prefix)
     assert proj["k_scale"].item() == pytest.approx(0.25)
     assert proj["v_scale"].item() == pytest.approx(0.5)
+
+
+def test_qwen4_dflash2_is_causal_and_mixed_input_context_capture():
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder
+
+    assert QWEN4_35B_GEOMETRY.dflash_capture_mixed_input is True
+    assert QWEN38_GEOMETRY.dflash_capture_mixed_input is False
+
+    text = {
+        "model_type": "qwen3",
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_act": "silu",
+        "dtype": "bfloat16",
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "tie_word_embeddings": False,
+        "use_sliding_window": True,
+        "is_causal": True,
+        "layer_types": ["sliding_attention"] * 5,
+        **QWEN4_35B_EXPECTED,
+    }
+    cfg = DFlash2Config.from_dict(
+        text,
+        target_hidden=QWEN4_35B_GEOMETRY.hidden_size,
+        target_vocabulary=QWEN4_35B_GEOMETRY.vocab_size,
+        target_layers=QWEN4_35B_GEOMETRY.num_hidden_layers,
+        expected=QWEN4_35B_EXPECTED,
+    )
+    assert cfg.is_causal is True
+
+    # Test mixed=True vs mixed=False capture helpers on contiguous and indexed captures
+    h = 4
+    geom = SimpleNamespace(hidden_size=h, dflash_capture_mixed_input=True)
+    written = []
+
+    class _FakeCapture:
+        def __call__(self, capture, features, column):
+            written.append(("full", column, features.clone()))
+
+        def write_selected(self, capture, features, column):
+            written.append(("sel", column, features.clone()))
+
+    dec = object.__new__(PreparedDecoder)
+    dec.geometry = geom
+    dec.context_layers = (19, 23)
+    dec.context_capture = _FakeCapture()
+
+    # Single-stream mixed=True contiguous (split halves)
+    ma = torch.arange(8, dtype=torch.bfloat16).view(2, h)
+    mb = torch.arange(8, 16, dtype=torch.bfloat16).view(2, h)
+    dec._capture_context_layer((None, None, None), 23, ma, mb, mixed=True)
+    kind, col, feat = written.pop()
+    assert kind == "full" and col == h
+    assert torch.equal(feat, torch.cat((ma, mb), dim=0))
+
+    # Single-stream mixed=True indexed
+    idx = torch.tensor([3, 0], dtype=torch.int64)
+    dec._capture_context_layer((None, idx, None), 19, ma, mb, mixed=True)
+    kind, col, feat = written.pop()
+    assert kind == "sel" and col == 0
+    assert torch.equal(feat, torch.stack((mb[1], ma[0]), dim=0))
+
+    # 4-stream mixed=False still computes mean(dim=1)
+    four_stream = torch.arange(32, dtype=torch.bfloat16).view(2, 4 * h)
+    dec._capture_context_layer((None, None, None), 19, four_stream, mixed=False)
+    kind, col, feat = written.pop()
+    assert kind == "full" and col == 0
+    assert torch.equal(feat, four_stream.view(2, 4, h).mean(dim=1))
+
+    # Sharded mixed=True writes directly without 4-stream reduction
+    dec.shard_tokens = 2
+    dec.half_tokens = 2
+    dec.shard_rows_a = torch.tensor([0, 1], dtype=torch.int64)
+    dec.shard_rows_b = torch.tensor([2, 3], dtype=torch.int64)
+    slots = {}
+    dec._capture_context_layer_sharded((None, None, None), slots, 19, ma, mb, mixed=True)
+    assert torch.equal(slots[19], torch.cat((ma, mb), dim=0))
+
+    # capture_context rejects a tap on the final layer when dflash_capture_mixed_input=True
+    dec.layers = [None] * 40
+    dec.last_layer_cache_only = False
+    dec.last_layer_single_row_tail = False
+    bad_draft = SimpleNamespace(target_layers=(39,), attention=SimpleNamespace(window=2048))
+    with pytest.raises(ValueError, match="following decoder layer"):
+        dec.capture_context(None, bad_draft)

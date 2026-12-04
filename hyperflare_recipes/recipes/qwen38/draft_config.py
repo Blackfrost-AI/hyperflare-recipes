@@ -19,7 +19,7 @@ QWEN4_35B_REPOSITORY = "RadixArk/Qwen4-35B-A3B-Dflash2"
 QWEN4_35B_REVISION = "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"
 QWEN4_35B_WEIGHT_BYTES = 790_330_000
 
-# RadixArk SpecForge Qwen3Config metadata sets is_causal=True while DFlash2 runs noncausal block attention.
+# RadixArk Qwen4-35B DFlash2 draft uses causal block attention (is_causal=True).
 QWEN4_35B_EXPECTED = dict(hidden_size=2048, intermediate_size=6144, num_hidden_layers=5, is_causal=True,
     num_attention_heads=16, num_key_value_heads=2, head_dim=128, vocab_size=248320,
     rms_norm_eps=1e-6, sliding_window=2048, rope_parameters=dict(rope_type="default", rope_theta=10000000, partial_rotary_factor=1.0, use_fope=False),

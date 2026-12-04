@@ -289,7 +289,7 @@ class DraftAttention:
         staged_value = scratch.window_value[:rows * count]
         self.attention = PreparedPagedAttention(scratch.query, staged_key,
             staged_value, self.pages, metadata.lengths, metadata.query_start_loc,
-            scratch.attended, mode="verify", width=self.block_size, window=a.window - 1, causal=False,
+            scratch.attended, mode="verify", width=self.block_size, window=a.window - 1, causal=config.is_causal,
             session=session, workspace=workspace, name=name + ".attention",
             caller_owned_placeholders=True).functional(session=session,
                 k_cache=None, v_cache=None, cache_seqlens=None, cu_seqlens_q=None)
@@ -566,7 +566,7 @@ class PooledDraftAttention:
         self.lengths = buffers.zeros(metadata.lengths.shape, metadata.lengths.dtype)
         self.attention = PreparedPagedAttention(scratch.query, self.staged_key, self.staged_value,
             self.pages, self.lengths, metadata.query_start_loc, scratch.attended,
-            mode="verify", width=scratch.block_size, window=a.window - 1, causal=False,
+            mode="verify", width=scratch.block_size, window=a.window - 1, causal=config.is_causal,
             session=session, workspace=workspace, name=name + ".attention")
         self.output = prepare_projection(scratch.attended.flatten(1), weights.output, scratch.partial,
             session=session, name=name + ".output", workspace=workspace)
