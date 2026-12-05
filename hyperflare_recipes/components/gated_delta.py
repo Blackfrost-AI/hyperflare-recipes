@@ -42,7 +42,7 @@ _FUSED_HANDLES = itertools.count()
 
 @torch.library.custom_op(
     "flare::gdn_record_fused",
-    mutates_args=("output", "delta", "keys", "decay", "convolution_state"),
+    mutates_args=("output", "delta", "keys", "decay", "convolution_state", "q_norm"),
 )
 def _record_gdn_fused(
     reads: list[torch.Tensor],
@@ -52,17 +52,33 @@ def _record_gdn_fused(
     keys: torch.Tensor,
     decay: torch.Tensor,
     convolution_state: torch.Tensor,
+    q_norm: torch.Tensor | None,
     handle: int,
 ) -> None:
     """Run short convolution, scalar-GDN recovery verification, and gated RMSNorm in one launch."""
     _FUSED_OWNERS[handle].run_fused_verify(
-        reads, recurrent_state, output, delta, keys, decay, convolution_state
+        reads,
+        recurrent_state,
+        output,
+        delta,
+        keys,
+        decay,
+        convolution_state,
+        q_norm=q_norm,
     )
 
 
 @_record_gdn_fused.register_fake
 def _fake_record_gdn_fused(
-    reads, recurrent_state, output, delta, keys, decay, convolution_state, handle
+    reads,
+    recurrent_state,
+    output,
+    delta,
+    keys,
+    decay,
+    convolution_state,
+    q_norm,
+    handle,
 ):
     pass
 
@@ -502,6 +518,8 @@ class PreparedGDN:
         self.fused_verify_plan = None
         self.fused_verify = None
         self._fused_verify_examples = None
+        self._fused_verify_q_norm_spec = None
+        self._fused_verify_q_norm = None
         self._bound_records = None
         use_b12x_fused_verify = (
             mode == "decode"
@@ -757,6 +775,31 @@ class PreparedGDN:
     def _finalize_fused_verify(self):
         if self.fused_verify_plan is not None and self._fused_verify_examples is not None:
             binding_ns, conv_ns = self._fused_verify_examples
+            self._fused_verify_q_norm_spec = next(
+                (
+                    spec
+                    for spec in self.fused_verify_plan.scratch_specs()
+                    if spec.name == "q_norm_scratch"
+                ),
+                None,
+            )
+            if (
+                self._fused_verify_q_norm_spec is not None
+                and not getattr(self, "_functional_requested", False)
+            ):
+                if isinstance(self._binding_workspace, ScratchArena):
+                    (self._fused_verify_q_norm,) = self._binding_workspace.views(
+                        (
+                            self._fused_verify_q_norm_spec.shape,
+                            self._fused_verify_q_norm_spec.dtype,
+                        )
+                    )
+                else:
+                    self._fused_verify_q_norm = torch.empty(
+                        self._fused_verify_q_norm_spec.shape,
+                        dtype=self._fused_verify_q_norm_spec.dtype,
+                        device=self._fused_verify_q_norm_spec.device,
+                    )
             self.fused_verify = gdn_decode.prepare_kda_fused_verify(
                 binding_ns,
                 conv_ns,
@@ -767,7 +810,18 @@ class PreparedGDN:
             )
             self._fused_verify_examples = None
 
-    def run_fused_verify(self, reads, recurrent_state, output, delta, keys, decay, convolution_state):
+    def run_fused_verify(
+        self,
+        reads,
+        recurrent_state,
+        output,
+        delta,
+        keys,
+        decay,
+        convolution_state,
+        *,
+        q_norm=None,
+    ):
         (projected, a, b, z, A_log, dt_bias, norm_weight, conv_weight, query_start_loc,
          convolution_slots, fresh, accepted_tokens, state_indices, num_seqs, num_tokens) = reads
         binding = SimpleNamespace(
@@ -787,6 +841,7 @@ class PreparedGDN:
             delta_cache=delta,
             keys_cache=keys,
             decay_cache=decay,
+            q_norm_scratch=q_norm,
         )
         convolution = SimpleNamespace(
             x=projected,
@@ -824,6 +879,7 @@ class PreparedGDN:
         self.workspace = None
         self._binding_workspace = None
         self._fused_verify_examples = None
+        self._fused_verify_q_norm = None
         self._bound_records = None
         if getattr(self, "_dynamic_metadata", False):
             self.metadata = None
@@ -841,13 +897,19 @@ class PreparedGDN:
             if records is None:
                 raise ValueError("functional GDN fused verification requires correction records")
             gated = torch.empty((self.tokens, self.value_heads, 128), dtype=torch.bfloat16, device=projected.device)
+            q_norm_spec = getattr(self, "_fused_verify_q_norm_spec", None)
+            q_norm = (
+                torch.empty(q_norm_spec.shape, dtype=q_norm_spec.dtype, device=projected.device)
+                if q_norm_spec is not None
+                else None
+            )
             _record_gdn_fused(
                 [projected, a, b, z.view_as(gated), module.A_log, module.dt_bias, module.norm.weight,
                  self.conv_weight, metadata.query_start_loc, metadata.convolution_slots,
                  metadata.fresh, metadata.accepted_tokens, metadata.state_indices,
                  metadata.num_seqs, metadata.num_tokens],
                 state.recurrent, gated, records.delta, records.keys, records.decay,
-                state.convolution, self.fused_handle,
+                state.convolution, q_norm, self.fused_handle,
             )
             return gated.view(self.tokens, -1), None
         if records is not None and self.recovered is None:
@@ -1018,6 +1080,7 @@ class PreparedGDN:
                 self._bound_records.keys,
                 self._bound_records.decay,
                 self.state.convolution,
+                q_norm=getattr(self, "_fused_verify_q_norm", None),
             )
             return
         if self.conv_binding is not None:
