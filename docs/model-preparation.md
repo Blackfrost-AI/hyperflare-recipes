@@ -137,14 +137,18 @@ frontend/protocol tests and build Flare and Heliopause against the pinned
 revision. Compare rendered prompts and token
 IDs with upstream when changing encoder behavior.
 
-The preparation dependency tracks the `main` branch of
-`local-inference-lab/flashinfer` in `pyproject.toml`; `uv.lock` records the
-resolved commit. `.github/workflows/track-flashinfer-main.yml` checks
-`local-inference-lab/flashinfer` `main` every 15 minutes and updates `uv.lock`
-on `main` when it advances, so `uv sync --locked --extra prepare --extra test`
-tracks `main` without manual pin edits. To pull an unmerged commit ahead of the
-scheduled refresh, run `uv lock --upgrade-package flashinfer-python` or
-`python scripts/setup_preparation.py`.
+The preparation dependencies track the `main` branches of
+`local-inference-lab/flashinfer` (`flashinfer-python`) and
+`NVIDIA/hyperflare-inference` (`ignition` and `flare-heliopause`) in
+`pyproject.toml`; `uv.lock` records the resolved commits.
+`.github/workflows/track-flashinfer-main.yml` checks both upstream `main`
+branches every 15 minutes and updates `uv.lock` on `main` when either advances,
+so `uv sync --locked --extra test` tracks upstream `main` without manual pin
+edits. To pull a `main` commit ahead of the scheduled
+refresh, run `uv lock --upgrade-package flashinfer-python` or
+`uv lock --upgrade-package ignition --upgrade-package flare-heliopause`
+(both `NVIDIA/hyperflare-inference` packages must be upgraded together so `uv`
+advances their shared Git revision).
 For local FlashInfer development, install the sibling
 checkout explicitly with `uv pip install --python .venv/bin/python --no-deps -e ../flashinfer`;
 `uv sync --locked --extra prepare --extra test` restores the Git dependency.
