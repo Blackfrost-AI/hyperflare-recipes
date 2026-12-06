@@ -121,6 +121,9 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     pages: int | None = None
     draft_snapshot: Path | None = None
+    draft_source: tuple[str, str] | None = None
+    hub_cache: Path | None = None
+    served_model_name: str | None = None
     geometry: QwenGeometry = QWEN38_GEOMETRY
 
     @property
@@ -330,6 +333,24 @@ class PreparationConfig(BasePreparationConfig):
         return max((width for _, width, _ in self.speculative_round_shapes), default=1) if self.mtp else 1
 
 
+def _draft_payload_fingerprint(draft_snapshot: Path | None) -> str | None:
+    """Fast deterministic fingerprint of a local DFlash2 checkpoint payload."""
+    if draft_snapshot is None:
+        return None
+    weights = Path(draft_snapshot) / "model.safetensors"
+    if not weights.is_file():
+        return None
+    size = weights.stat().st_size
+    digest = hashlib.sha256(str(size).encode())
+    chunk = 1 << 20
+    with weights.open("rb") as handle:
+        digest.update(handle.read(min(size, chunk)))
+        if size > chunk:
+            handle.seek(max(0, size - chunk))
+            digest.update(handle.read(chunk))
+    return digest.hexdigest()
+
+
 def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     sources = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                for path in sorted(Path(__file__).parent.glob("*.py"))}
@@ -355,8 +376,15 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
                 online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
                 mtp_expert_quantization=config.mtp_expert_quantization)
             if draft_config is not None:
-                spec = draft_spec(geometry)
-                value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
+                if config.draft_source is not None:
+                    draft_repo, draft_rev = config.draft_source
+                else:
+                    spec = draft_spec(geometry)
+                    draft_repo, draft_rev = spec.repository, spec.revision
+                value["draft"].update(repository=draft_repo, revision=draft_rev, config=draft_config.text)
+                fingerprint = _draft_payload_fingerprint(config.draft_snapshot)
+                if fingerprint is not None:
+                    value["draft"]["payload_fingerprint"] = fingerprint
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -602,7 +630,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     device = torch.device("cuda", config.device if config.devices is None else config.devices[rank])
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_qwen38_checkpoint(snapshot)
+        manifest = inspect_qwen38_checkpoint(snapshot, hub_cache=config.hub_cache)
     g = manifest.geometry
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
     # that memory to the device once tuning completes, before compiled forwards are bound.
@@ -1083,7 +1111,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 speculative_method=config.speculative_method,
                 speculative_state_columns=8, draft_raw_ring_capacity=layout.draft_ring_capacity if has_mtp else 0,
                 speculative_fixed_width=config.speculative_fixed_width)
-        tokenizer_path = frontend_asset_path(manifest.snapshot, "tokenizer.json")
+        tokenizer_path = frontend_asset_path(
+            manifest.snapshot, "tokenizer.json",
+            allow_qwen4_compat_fallback=not g.strict_frontend_hashes,
+            hub_cache=config.hub_cache,
+        )
         tokenizer_sha256 = (
             FRONTEND_SHA256["tokenizer.json"] if g.strict_frontend_hashes
             else manifest.metadata_sha256["tokenizer.json"]
@@ -1095,7 +1127,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         buffers["request_pending_token"] = requests.pending_token
         active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
         image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
-        server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,
+        model_id = (
+            config.served_model_name
+            if config.served_model_name is not None
+            else (MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name)
+        )
+        server_config = {"model_id": model_id,
             "identity": _identity(manifest, shard.world_size, config=config, draft_config=draft_config),
             "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
             "pages": page_capacity, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": 64,
@@ -1103,7 +1140,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             "sampling_defaults": active_recipe.sampling_defaults.as_dict(),
             "model_contract": prepare_contract(signatures, buffers, state, image_slots=config.image_concurrency, page_tokens=64, draft_lag=1 if has_mtp else (0 if has_dflash else None), embedding_tables=(0,), regions=cache_regions),
             "assets": {"tokenizer": {"path": str(tokenizer_path.resolve()), "sha256": tokenizer_sha256}}}
-        template_bytes = frontend_asset_path(manifest.snapshot, "chat_template.jinja").read_bytes()
+        template_bytes = frontend_asset_path(
+            manifest.snapshot, "chat_template.jinja",
+            allow_qwen4_compat_fallback=not g.strict_frontend_hashes,
+            hub_cache=config.hub_cache,
+        ).read_bytes()
         if g.strict_frontend_hashes:
             server_config["assets"]["chat_template"] = annotated_template_asset(
                 template_bytes, Path(__file__).with_name("assets") / "chat_template.patch.json"

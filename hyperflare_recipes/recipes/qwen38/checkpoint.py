@@ -27,14 +27,35 @@ from . import checkpoint_schema as qwen38
 from .geometry import QWEN38_GEOMETRY, QwenGeometry, geometry_for_config
 
 
-def frontend_asset_path(snapshot: Path, name: str) -> Path:
-    """Resolve a frontend asset from the snapshot root or its tokenizer-compat subdirectory."""
+def frontend_asset_path(
+    snapshot: Path,
+    name: str,
+    *,
+    allow_qwen4_compat_fallback: bool = False,
+    hub_cache: Path | None = None,
+) -> Path:
+    """Resolve a frontend asset from the snapshot root, tokenizer-compat, or pinned Qwen4 compat fallback."""
     direct = snapshot / name
     if direct.exists():
         return direct
     compat = snapshot / "tokenizer-compat" / name
     if compat.exists():
         return compat
+    if (
+        allow_qwen4_compat_fallback
+        and name in ("tokenizer.json", "chat_template.jinja")
+        and ((snapshot / "tiktoken.model").is_file() or (snapshot / "tokenizer_config.json").is_file())
+    ):
+        from huggingface_hub import hf_hub_download
+
+        return Path(
+            hf_hub_download(
+                qwen38.QWEN4_TOKENIZER_COMPAT_REPO,
+                f"tokenizer-compat/{name}",
+                revision=qwen38.QWEN4_TOKENIZER_COMPAT_REVISION,
+                cache_dir=hub_cache,
+            )
+        )
     return direct
 
 
@@ -76,7 +97,12 @@ class CheckpointManifest(IndexedCheckpoint):
             },
             "metadata_sha256": dict(self.metadata_sha256),
             "frontend_assets": {
-                name: {"path": str(frontend_asset_path(self.snapshot, name)), "sha256": self.metadata_sha256[name]}
+                name: {
+                    "path": str(frontend_asset_path(
+                        self.snapshot, name, allow_qwen4_compat_fallback=not geometry.strict_frontend_hashes
+                    )),
+                    "sha256": self.metadata_sha256[name],
+                }
                 for name in qwen38.FRONTEND_SHA256
             },
             "headers_sha256": self.headers_sha256,
@@ -244,11 +270,14 @@ def _validate_tensors(
         if tensor is None:
             raise CheckpointError(f"missing required tensor: {name}")
         dtype_ok = tensor.dtype in dtype if isinstance(dtype, tuple) else tensor.dtype == dtype
-        if (
-            not dtype_ok or len(tensor.shape) != len(shape)
-            or any(expected is not None and actual != expected
-                   for actual, expected in zip(tensor.shape, shape))
-        ):
+        shape_ok = (
+            len(tensor.shape) == len(shape)
+            and all(expected is None or actual == expected
+                    for actual, expected in zip(tensor.shape, shape))
+        )
+        if not shape_ok and name == f"{qwen38.PLE_PREFIX}.ngram_embedding.weight_scale":
+            shape_ok = tensor.shape in ((), (1,))
+        if not dtype_ok or not shape_ok:
             raise CheckpointError(
                 f"{name}: expected {dtype} {shape}, got {tensor.dtype} {tensor.shape}"
             )
@@ -292,10 +321,16 @@ def _validate_tensors(
 def _inspect_frontend_assets(
     snapshot: Path,
     geometry: QwenGeometry = QWEN38_GEOMETRY,
+    *,
+    hub_cache: Path | None = None,
 ) -> dict[str, str]:
     fingerprints = {}
     for name, expected in qwen38.FRONTEND_SHA256.items():
-        path = snapshot / name if geometry.strict_frontend_hashes else frontend_asset_path(snapshot, name)
+        path = (
+            snapshot / name
+            if geometry.strict_frontend_hashes
+            else frontend_asset_path(snapshot, name, allow_qwen4_compat_fallback=True, hub_cache=hub_cache)
+        )
         with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         if geometry.strict_frontend_hashes and digest != expected:
@@ -306,7 +341,7 @@ def _inspect_frontend_assets(
     return fingerprints
 
 
-def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
+def inspect_qwen38_checkpoint(snapshot: str | Path, *, hub_cache: Path | None = None) -> CheckpointManifest:
     """Validate model geometry and declared storage; tensor payloads are not read.
 
     The returned shard_paths and index_path can be passed to b12x's weight
@@ -324,7 +359,7 @@ def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:
 
     config = read_json("config.json")
     geometry = _validate_config(config)
-    metadata.update(_inspect_frontend_assets(snapshot, geometry))
+    metadata.update(_inspect_frontend_assets(snapshot, geometry, hub_cache=hub_cache))
     index = read_json("model.safetensors.index.json")
     generation = read_json("generation_config.json")
     indexed = _inspect_indexed_checkpoint(snapshot, index)

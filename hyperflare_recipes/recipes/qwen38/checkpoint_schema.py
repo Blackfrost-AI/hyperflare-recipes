@@ -22,6 +22,8 @@ FRONTEND_SHA256 = {
 TEXT_PREFIX = "model.language_model"
 PLE_PREFIX = f"{TEXT_PREFIX}.layers.1.ple.ple_embedding"
 EXCLUDED_QUANTIZATION_ALIAS = "mtp.layers.48.mlp.experts"
+QWEN4_TOKENIZER_COMPAT_REPO = "Qwen/Qwen4-35B-A3B"
+QWEN4_TOKENIZER_COMPAT_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
 
 TEXT_GEOMETRY = {
     "hidden_size": 2560,
@@ -270,7 +272,7 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
         and quantization.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
     )
     if ple_fp8:
-        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", "BF16", (1,)
+        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", ("BF16", "F32"), (1,)
         for i in range(geometry.ple_table_planes):
             prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
             yield f"{prefix}.weight", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)

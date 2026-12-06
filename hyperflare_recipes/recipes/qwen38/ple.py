@@ -667,8 +667,14 @@ class PLETable:
         config, layout = table_layout(manifest, device)
         if fp8:
             scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
-            if scale.dtype != torch.bfloat16 or scale.shape != (1,) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
-                raise ValueError("FP8 PLE global scale must be a finite positive BF16 scalar")
+            if (
+                scale.dtype not in (torch.bfloat16, torch.float32)
+                or scale.shape not in ((), (1,))
+                or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all())
+            ):
+                raise ValueError("FP8 PLE global scale must be a finite positive BF16 or FP32 scalar")
+            global_scale = float(scale.float().item())
+            scale = scale.reshape(1).to(torch.bfloat16)
             plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
             weight_cols = g.ple_embedding_width
             table_bytes = g.ple_fp8_bytes
@@ -676,6 +682,7 @@ class PLETable:
             scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale_2")
             if scale.dtype != torch.float32 or scale.shape != (1,) or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
                 raise ValueError("PLE global scale must be a finite positive FP32 scalar")
+            global_scale = float(scale.float().item())
             plane_specs = (
                 ("weight", g.ple_packed_width, "U8"),
                 ("weight_scale", g.ple_scale_width, "F8_E4M3"),
@@ -717,7 +724,7 @@ class PLETable:
                     torch.zeros((tokens * heads, weight_cols), dtype=torch.uint8, device=device),
                     scales_buf,
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
-                    float(scale.float().item()), prefetch_mailbox=prefetch_mailbox)
+                    global_scale, prefetch_mailbox=prefetch_mailbox)
             except BaseException:
                 if prefetch_mailbox is not None:
                     prefetch_mailbox.close()

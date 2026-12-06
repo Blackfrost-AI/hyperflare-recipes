@@ -43,7 +43,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
-from .draft_config import draft_spec
+from .draft_config import draft_spec, resolve_draft_snapshot
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
@@ -127,6 +127,20 @@ class Qwen38Parameters(RecipeParameters):
         help="quantize fused BF16 MTP routed experts online to NVFP4 W4A16",
         status_label=lambda v: f"MTP experts {v.upper()}" if v else None,
     )
+    dflash_model: str | None = param(
+        None,
+        flag="--dflash-model",
+        metavar="MODEL",
+        value_type=str,
+        group="speculative decoding",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        manifest_key="dflash_model",
+        requires_speculation=True,
+        default_label="recipe default",
+        help="local DFlash2 draft directory or Hugging Face repository[@revision];"
+             " defaults to colocated dflash2/ when present, else the checkpoint's pinned draft",
+        status_label=lambda v: f"DFlash2 {Path(v).name}" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -162,6 +176,19 @@ class Qwen38Parameters(RecipeParameters):
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
             raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
+        if self.dflash_model is not None:
+            if self.speculation is None or self.speculation.method != "dflash2":
+                raise UsageError("--dflash-model requires --speculative-method dflash2")
+            local = Path(self.dflash_model).expanduser()
+            if local.is_dir():
+                if not (local / "config.json").is_file() or not (local / "model.safetensors").is_file():
+                    raise UsageError(
+                        f"--dflash-model {local}: local DFlash2 directory must contain config.json and model.safetensors"
+                    )
+            elif "/" not in self.dflash_model:
+                raise UsageError(
+                    f"--dflash-model {self.dflash_model!r} must be a local directory or Hugging Face repository[@revision]"
+                )
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -212,14 +239,23 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     )
     speculation = plan.speculation
     draft_snapshot = None
+    draft_source = None
     if speculation is not None and speculation.method == "dflash2":
-        from huggingface_hub import snapshot_download
-        spec = draft_spec(geometry)
-        draft_repo, draft_rev = spec.repository, spec.revision
-        draft_snapshot = Path(snapshot_download(
-            draft_repo, revision=draft_rev, cache_dir=plan.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
-        ))
+        draft_snapshot, draft_repo, draft_rev = resolve_draft_snapshot(
+            plan.parameters.dflash_model,
+            target_snapshot=Path(snapshot),
+            geometry=geometry,
+            checkpoint=plan.checkpoint,
+            hub_cache=plan.hub_cache,
+        )
+        draft_source = (draft_repo, draft_rev)
+    served_model_name = None
+    if geometry is QWEN4_35B_GEOMETRY and (
+        plan.checkpoint.alias == "cyber-frost-35b-nvfp4"
+        or "cyber-frost-35b" in str(plan.checkpoint.repository).casefold()
+        or "cyber-frost-35b" in Path(snapshot).name.casefold()
+    ):
+        served_model_name = "Blackfrost-AI/Cyber-Frost-35B-NVFP4"
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -235,6 +271,9 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         draft_snapshot=draft_snapshot,
+        draft_source=draft_source,
+        hub_cache=plan.hub_cache,
+        served_model_name=served_model_name,
         geometry=geometry,
     )
     if plan.world_size == 1:
@@ -409,6 +448,24 @@ QWEN4_35B_RECIPE = Recipe(
             draft_bytes=559_624_704,
             expansion_bytes=904_761_704,
             scale_compressed_device_bytes={"csf": 23_475_959_640 - 904_761_704},
+        ),
+        Qwen38Checkpoint(
+            alias="cyber-frost-35b-nvfp4",
+            repository="Blackfrost-AI/Cyber-Frost-35B-NVFP4",
+            revision="ac05ffb98b7739e07a477893383fea4606ca9280",
+            architecture=QWEN4_35B_GEOMETRY.architecture,
+            stored_bytes=46_861_194_748,
+            device_bytes=26_380_735_992,
+            draft_bytes=1_717_249_536,
+            expansion_bytes=0,
+            scale_compressed_device_bytes={
+                "csf": 26_380_735_992 - (
+                    QWEN4_35B_GEOMETRY.routed_expert_scale_bytes
+                    * _CSF_ESTIMATED_SCALE_SAVING_NUM
+                    // _CSF_ESTIMATED_SCALE_SAVING_DEN
+                ),
+            },
+            bf16_mtp_experts=True,
         ),
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,
